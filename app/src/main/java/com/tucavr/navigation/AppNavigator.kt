@@ -18,7 +18,7 @@ package com.tucavr.navigation
  * `current` comeca em [home] e nunca fica fora da pilha: representa "onde
  * estou agora", enquanto a pilha privada guarda so o historico por tras dele.
  */
-class AppNavigator(private val home: Destination = Destination.Home) {
+class AppNavigator(private val home: Destination = Destination.SharedServer) {
     private val backStack = ArrayDeque<Destination>()
 
     var current: Destination = home

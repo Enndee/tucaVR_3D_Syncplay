@@ -46,9 +46,26 @@ impl PrerollState {
     }
 }
 
+/// A sync seek decodes from an earlier keyframe, but must not present it as
+/// the requested position. `None` preserves ordinary player seek behavior.
+pub fn before_sync_target(pts: f64, target: Option<f64>) -> bool {
+    matches!(target, Some(t) if pts.is_finite() && t.is_finite() && pts < t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_seek_drops_early_decoded_frames_but_not_the_target() {
+        let target = Some(205.353925);
+        assert!(before_sync_target(202.826736, target));
+        assert!(before_sync_target(205.353924, target));
+        assert!(!before_sync_target(205.353925, target));
+        assert!(!before_sync_target(205.37, target));
+        assert!(!before_sync_target(202.826736, None));
+        assert!(!before_sync_target(f64::NAN, target));
+    }
 
     #[test]
     fn inactive_by_default_never_claims_a_landing_frame() {

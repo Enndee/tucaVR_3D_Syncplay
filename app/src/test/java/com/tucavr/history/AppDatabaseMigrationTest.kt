@@ -188,18 +188,7 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun `migration 6 to 7 creates custom_environment with the expected columns`() {
-        applyMigration(AppDatabase.MIGRATION_6_7_SQL)
-
-        assertTrue(connection.tableExists("custom_environment"))
-        assertEquals(
-            listOf("id", "name", "created_at_ms"),
-            connection.columnNames("custom_environment"),
-        )
-    }
-
-    @Test
-    fun `full migration chain 1 to 8 preserves playback_history data untouched`() {
+    fun `full migration chain 1 to 6 preserves playback_history data untouched`() {
         insertSampleHistoryRow()
 
         applyMigration(AppDatabase.MIGRATION_1_2_SQL)
@@ -207,8 +196,6 @@ class AppDatabaseMigrationTest {
         applyMigration(AppDatabase.MIGRATION_3_4_SQL)
         applyMigration(AppDatabase.MIGRATION_4_5_SQL)
         applyMigration(AppDatabase.MIGRATION_5_6_SQL)
-        applyMigration(AppDatabase.MIGRATION_6_7_SQL)
-        applyMigration(AppDatabase.MIGRATION_7_8_SQL)
 
         connection.createStatement().use { stmt ->
             stmt.executeQuery("SELECT title, mediaPath, positionMs, durationMs, sourceType FROM playback_history").use { rs ->
@@ -222,7 +209,7 @@ class AppDatabaseMigrationTest {
             }
         }
 
-        // All nine tables from every version coexist after the complete migration chain.
+        // All seven tables from every version coexist after the complete migration chain.
         assertTrue(connection.tableExists("playback_history"))
         assertTrue(connection.tableExists("saved_servers"))
         assertTrue(connection.tableExists("playlists"))
@@ -231,61 +218,6 @@ class AppDatabaseMigrationTest {
         assertTrue(connection.tableExists("folder_media_status"))
         assertTrue(connection.tableExists("media_metadata_cache"))
         assertTrue(connection.tableExists("browser_bookmarks"))
-        assertTrue(connection.tableExists("custom_environment"))
-
-        val cols = connection.columnNames("media_metadata_cache")
-        assertTrue(cols.contains("tracksJson"))
-        assertTrue(cols.contains("tagsJson"))
-        assertTrue(cols.contains("fileSizeBytes"))
-    }
-
-    @Test
-    fun `migration 7 to 8 adds tracksJson tagsJson fileSizeBytes to media_metadata_cache`() {
-        applyMigration(AppDatabase.MIGRATION_1_2_SQL)
-        applyMigration(AppDatabase.MIGRATION_2_3_SQL)
-        applyMigration(AppDatabase.MIGRATION_3_4_SQL)
-        applyMigration(AppDatabase.MIGRATION_4_5_SQL)
-        applyMigration(AppDatabase.MIGRATION_5_6_SQL)
-        applyMigration(AppDatabase.MIGRATION_6_7_SQL)
-
-        connection.prepareStatement(
-            "INSERT INTO `media_metadata_cache` " +
-                "(mediaKey, container, containerLong, durationMs, bitRate, " +
-                "format3dIndex, detectionConfidence, videoWidth, videoHeight, videoCodec, fetchedAt) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ).use { stmt ->
-            stmt.setString(1, "test_key")
-            stmt.setString(2, "mp4")
-            stmt.setString(3, "QuickTime / MOV")
-            stmt.setLong(4, 120_000L)
-            stmt.setLong(5, 5_000_000L)
-            stmt.setInt(6, 0)
-            stmt.setInt(7, 4)
-            stmt.setInt(8, 1920)
-            stmt.setInt(9, 1080)
-            stmt.setString(10, "h264")
-            stmt.setLong(11, 1_700_000_000_000L)
-            stmt.executeUpdate()
-        }
-
-        applyMigration(AppDatabase.MIGRATION_7_8_SQL)
-
-        val cols = connection.columnNames("media_metadata_cache")
-        assertTrue(cols.contains("tracksJson"))
-        assertTrue(cols.contains("tagsJson"))
-        assertTrue(cols.contains("fileSizeBytes"))
-
-        connection.createStatement().use { stmt ->
-            stmt.executeQuery(
-                "SELECT tracksJson, tagsJson, fileSizeBytes " +
-                    "FROM media_metadata_cache WHERE mediaKey = 'test_key'",
-            ).use { rs ->
-                assertTrue(rs.next())
-                assertEquals("", rs.getString("tracksJson"))
-                assertEquals("", rs.getString("tagsJson"))
-                assertEquals(0L, rs.getLong("fileSizeBytes"))
-            }
-        }
     }
 
     @Test
@@ -301,8 +233,6 @@ class AppDatabaseMigrationTest {
         applyMigration(AppDatabase.MIGRATION_4_5_SQL)
         applyMigration(AppDatabase.MIGRATION_5_6_SQL)
         applyMigration(AppDatabase.MIGRATION_5_6_SQL)
-        applyMigration(AppDatabase.MIGRATION_6_7_SQL)
-        applyMigration(AppDatabase.MIGRATION_6_7_SQL)
 
         assertTrue(connection.tableExists("saved_servers"))
         assertTrue(connection.tableExists("playlists"))
@@ -310,50 +240,5 @@ class AppDatabaseMigrationTest {
         assertTrue(connection.tableExists("folder_media_status"))
         assertTrue(connection.tableExists("media_metadata_cache"))
         assertTrue(connection.tableExists("browser_bookmarks"))
-    }
-
-    @Test
-    fun `batch IN queries work against playback_history and folder_media_status schemas`() {
-        applyMigration(AppDatabase.MIGRATION_1_2_SQL)
-        applyMigration(AppDatabase.MIGRATION_2_3_SQL)
-        applyMigration(AppDatabase.MIGRATION_3_4_SQL)
-        applyMigration(AppDatabase.MIGRATION_4_5_SQL)
-        insertSampleHistoryRow()
-
-        connection.prepareStatement(
-            "INSERT INTO `folder_media_status` (folderKey, hasPlayableMedia, scanCompletedFully, lastCheckedAt, sourceKind) " +
-                "VALUES (?, ?, ?, ?, ?)",
-        ).use { stmt ->
-            stmt.setString(1, "smb|nas|share|movies")
-            stmt.setInt(2, 1)
-            stmt.setInt(3, 1)
-            stmt.setLong(4, 1_700_000_000_000L)
-            stmt.setString(5, "smb")
-            stmt.executeUpdate()
-        }
-
-        connection.prepareStatement(
-            "SELECT historyKey FROM playback_history WHERE historyKey IN (?, ?)",
-        ).use { stmt ->
-            stmt.setString(1, "local::/sdcard/Movies/clip.mp4")
-            stmt.setString(2, "missing")
-            stmt.executeQuery().use { rs ->
-                assertTrue(rs.next())
-                assertEquals("local::/sdcard/Movies/clip.mp4", rs.getString("historyKey"))
-                assertFalse(rs.next())
-            }
-        }
-
-        connection.prepareStatement(
-            "SELECT folderKey FROM folder_media_status WHERE folderKey IN (?, ?)",
-        ).use { stmt ->
-            stmt.setString(1, "smb|nas|share|movies")
-            stmt.setString(2, "missing")
-            stmt.executeQuery().use { rs ->
-                assertTrue(rs.next())
-                assertEquals("smb|nas|share|movies", rs.getString("folderKey"))
-                assertFalse(rs.next())
-            }
-        }
     }
 }

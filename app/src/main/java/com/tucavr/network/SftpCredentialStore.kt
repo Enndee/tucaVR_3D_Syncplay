@@ -46,33 +46,9 @@ class SftpCredentialStore(
     private val credentials: ServerCredentialStore,
 ) {
     constructor(context: Context) : this(
-        daoFactory(context.applicationContext ?: context),
-        ServerCredentialStore.getInstance(context),
+        AppDatabase.getInstance(context).savedServerDao(),
+        ServerCredentialStore(context),
     )
-
-    companion object {
-        @Volatile
-        private var instance: SftpCredentialStore? = null
-
-        internal var daoFactory: (Context) -> SavedServerDao = { ctx ->
-            AppDatabase.getInstance(ctx).savedServerDao()
-        }
-
-        fun getInstance(context: Context): SftpCredentialStore {
-            instance?.let { return it }
-            val appContext = context.applicationContext ?: context
-            return synchronized(this) {
-                instance ?: SftpCredentialStore(appContext).also { instance = it }
-            }
-        }
-
-        internal fun resetForTesting() {
-            synchronized(this) {
-                instance = null
-                daoFactory = { ctx -> AppDatabase.getInstance(ctx).savedServerDao() }
-            }
-        }
-    }
 
     fun list(): List<SftpServer> =
         runBlocking(Dispatchers.IO) {
@@ -108,22 +84,6 @@ class SftpCredentialStore(
                 // Log / ignore
             }
         }
-    }
-
-    /**
-     * Pins [fingerprint] for a saved server, or forgets the pinned one when null so the next
-     * connection asks the user to trust the server again (#223). Password and key are kept.
-     */
-    fun setHostKeyFingerprint(
-        id: String,
-        fingerprint: String?,
-    ) {
-        credentials.saveCredentials(
-            id,
-            password = credentials.getPassword(id),
-            privateKey = credentials.getPrivateKey(id),
-            hostKeyFingerprint = fingerprint,
-        )
     }
 
     fun remove(id: String) {

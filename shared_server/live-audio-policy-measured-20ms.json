@@ -1,0 +1,46 @@
+{
+  "live_start_clock_policy": {
+    "max_offset_deviation_twice_ns": 20000000,
+    "max_pair_skew_ns": 20000000,
+    "max_relative_drift_ppb": 100000,
+    "max_sample_age_ns": 10000000000,
+    "max_total_uncertainty_twice_ns": 40000000,
+    "max_uncertainty_twice_ns": 20000000,
+    "minimum_lead_ns": 500000000
+  },
+  "live_start_pipeline_policy": {
+    "maximum_evidence_age_ns": 1000000000,
+    "minimum_queued_samples": 9600
+  },
+  "output": {
+    "blocksize_frames": 256,
+    "endpoint_check_interval_seconds": 0.02,
+    "max_blocks": 64,
+    "max_bytes": 2097152
+  },
+  "pipeline": {
+    "arming_window_ns": 200000000,
+    "cleanup_timeout": 2.0,
+    "drain_timeout_seconds": 5.0,
+    "max_decoder_bytes": 2097152,
+    "max_decoder_records": 128,
+    "max_lateness_ns": 15000000,
+    "max_output_blocks": 64,
+    "max_output_bytes": 2097152,
+    "pcm_byte_capacity": 6291456,
+    "pcm_capacity": 128,
+    "presentation_lead_ns": 2500000000,
+    "queue_owner_poll_seconds": 0.005,
+    "startup_timeout_seconds": 10.0,
+    "submit_ahead_ns": 250000000
+  },
+  "portaudio_clock_policy": {
+    "maximum_future_projection_ns": 100000000,
+    "maximum_relative_drift_ppb": 100000,
+    "maximum_sample_age_ns": 1000000000,
+    "maximum_uncertainty_ns": 20000000,
+    "minimum_samples": 4,
+    "minimum_span_ns": 50000000,
+    "sample_window": 8
+  }
+}

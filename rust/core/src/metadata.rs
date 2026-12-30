@@ -14,7 +14,7 @@ const TAG_WHITELIST: &[&str] = &["title", "artist", "album", "date", "genre", "c
 /// header/index, nenhum frame; mesma ressalva de `thumbnail::generate`
 /// sobre rodar sempre numa thread de fundo do lado chamador.
 pub fn extract(path: &str) -> Result<MediaMetadata, String> {
-    let demuxer = Demuxer::open_probe(path, None)?;
+    let demuxer = Demuxer::open_probe(path)?;
     Ok(extract_from(&demuxer, path))
 }
 
@@ -51,7 +51,7 @@ pub fn extract_from(demuxer: &Demuxer, path: &str) -> MediaMetadata {
         .map(|t| (t.width, t.height))
         .unwrap_or((0, 0));
 
-    let (fmt, confidence, _) = crate::format3d_detect::detect(demuxer, path, video_w, video_h);
+    let (fmt, confidence) = crate::format3d_detect::detect(demuxer, path, video_w, video_h);
     let format3d_index = fmt.to_screen_mode_index();
     let detection_confidence = confidence as u8;
 
@@ -108,13 +108,19 @@ fn track_info(
         .disposition()
         .contains(ffmpeg::format::stream::Disposition::DEFAULT);
 
-    let fps_milli = {
-        let rate = stream.avg_frame_rate();
-        if rate.denominator() == 0 {
-            0
+    let fps_milli = unsafe {
+        let r_fps = (*stream.as_ptr()).r_frame_rate;
+        let avg_fps = (*stream.as_ptr()).avg_frame_rate;
+        let r = if r_fps.den > 0 { r_fps.num as f64 / r_fps.den as f64 } else { 0.0 };
+        let a = if avg_fps.den > 0 { avg_fps.num as f64 / avg_fps.den as f64 } else { 0.0 };
+        let chosen = if r.is_finite() && (1.0..=240.0).contains(&r) && (a <= 0.0 || (a - r).abs() <= 1.0) {
+            r
+        } else if a.is_finite() && (1.0..=240.0).contains(&a) {
+            a
         } else {
-            ((rate.numerator() as f64 / rate.denominator() as f64) * 1000.0).round() as u32
-        }
+            r
+        };
+        if chosen <= 0.0 { 0 } else { (chosen * 1000.0).round() as u32 }
     };
 
     // AVCodecParameters.width/height/ch_layout.nb_channels/sample_rate/bit_rate —

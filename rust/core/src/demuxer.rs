@@ -1,6 +1,5 @@
 use ffmpeg::format::context::{Input, StreamIo};
 use ffmpeg_next as ffmpeg;
-use media_logic::session::InterruptHandle;
 use protocols::prefetch::{PrefetchReader, PrefetchStats, RangeSource, SharedRangeSource};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,7 +56,6 @@ fn fast_probe_options() -> ffmpeg::Dictionary<'static> {
 pub enum ReadPacketOutcome {
     Packet(usize, ffmpeg::Packet),
     Eof,
-    Cancelled,
     Error(String),
 }
 
@@ -104,11 +102,6 @@ pub struct Demuxer {
     // F4: pacotes corrompidos/invalidos
     // descartados silenciosamente por read_packet() abaixo — antes disto, invisivel.
     pub corrupt_packets: Arc<AtomicU64>,
-    /// Renditions an HLS/DASH stream may switch to mid-stream (empty for plain files), read from
-    /// the playlist before the source disappears into the opaque `StreamIo`.
-    pub variants: Vec<media_logic::codec::StreamVariant>,
-    /// Atomic interrupt handle to cancel blocking libavformat I/O reads on stop or seek (#173).
-    interrupt: InterruptHandle,
 }
 
 impl Demuxer {
@@ -135,171 +128,108 @@ impl Demuxer {
     ///   internamente, entao nao ha necessidade de reinventar isso para
     ///   HTTP sem TLS.
     pub fn new(path: &str) -> Result<Self, String> {
-        Self::open(path, None, None)
+        Self::open(path, None)
     }
 
-    /// Like `new()`, but optionally accepts a `ConnectionCache` to reuse
-    /// connections from a prior session on the same path, and an optional
-    /// `InterruptHandle` to abort blocking reads on stop/seek (#173).
-    pub fn open(
-        path: &str,
-        cache: Option<&mut ConnectionCache>,
-        interrupt: Option<InterruptHandle>,
-    ) -> Result<Self, String> {
-        Self::open_with(path, cache, FetchProfile::Playback, interrupt)
+    /// Como `new()`, mas aceita um `ConnectionCache` opcional (ver o tipo
+    /// acima) pra reaproveitar a conexao SFTP de uma sessao anterior no
+    /// MESMO path em vez de reabrir do zero — usado por
+    /// `PlaybackController::load_at` (seek), nao por chamadores avulsos
+    /// como `thumbnail::generate`.
+    pub fn open(path: &str, cache: Option<&mut ConnectionCache>) -> Result<Self, String> {
+        Self::open_with(path, cache, FetchProfile::Playback)
     }
 
     /// Como `new()`, para quem le so o cabecalho e um ou poucos quadros (miniatura, metadados): as
-    /// fontes remotas usam blocos pequenos e nao buscam nada que nao seja lido. `interrupt` aborts
-    /// the container probe and every later read; the connection setup itself is not interruptible.
-    pub fn open_probe(path: &str, interrupt: Option<InterruptHandle>) -> Result<Self, String> {
-        Self::open_with(path, None, FetchProfile::Probe, interrupt)
+    /// fontes remotas usam blocos pequenos e nao buscam nada que nao seja lido.
+    pub fn open_probe(path: &str) -> Result<Self, String> {
+        Self::open_with(path, None, FetchProfile::Probe)
     }
 
     fn open_with(
         path: &str,
         cache: Option<&mut ConnectionCache>,
         profile: FetchProfile,
-        interrupt: Option<InterruptHandle>,
     ) -> Result<Self, String> {
         ffmpeg::init().map_err(|e| e.to_string())?;
 
-        let interrupt = interrupt.unwrap_or_default();
         let mut network_stats = None;
-        let mut variants = Vec::new();
 
         let ictx = if let Some(target) = protocols::smb::SmbTarget::from_internal(path) {
-            let shared = Self::smb_source(path, &target, cache, profile)?;
+            let shared = Self::smb_source(path, &target, cache)?;
             let reader = profile.reader(shared);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
+            ffmpeg::format::input_from_stream(
                 stream_io,
                 Some(&target.path),
                 Some(fast_probe_options()),
-                move || i.is_interrupted(),
             )
             .map_err(|e| e.to_string())?
         } else if let Some(target) = protocols::ftp::FtpTarget::from_internal(path) {
-            let source = match profile {
-                FetchProfile::Playback => protocols::ftp::FtpFileSource::open(&target)?,
-                FetchProfile::Probe => protocols::ftp::FtpFileSource::open_for_probe(&target)?,
-            };
+            let source = protocols::ftp::FtpFileSource::open(&target)?;
             let reader = profile.reader(source);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
+            ffmpeg::format::input_from_stream(
                 stream_io,
                 Some(&target.path),
                 Some(fast_probe_options()),
-                move || i.is_interrupted(),
             )
             .map_err(|e| e.to_string())?
         } else if let Some(target) = protocols::sftp::SftpTarget::from_internal(path) {
-            let shared = Self::sftp_source(path, &target, cache, profile)?;
+            let shared = Self::sftp_source(path, &target, cache)?;
             let reader = profile.reader(shared);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
+            ffmpeg::format::input_from_stream(
                 stream_io,
                 Some(&target.path),
                 Some(fast_probe_options()),
-                move || i.is_interrupted(),
             )
             .map_err(|e| e.to_string())?
         } else if let Some(target) = protocols::nfs::NfsTarget::from_internal(path) {
-            let source = match profile {
-                FetchProfile::Playback => protocols::nfs::NfsFileSource::open(&target)?,
-                FetchProfile::Probe => protocols::nfs::NfsFileSource::open_for_probe(&target)?,
-            };
+            let source = protocols::nfs::NfsFileSource::open(&target)?;
             let reader = profile.reader(source);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
+            ffmpeg::format::input_from_stream(
                 stream_io,
                 Some(&target.file_path),
                 Some(fast_probe_options()),
-                move || i.is_interrupted(),
             )
             .map_err(|e| e.to_string())?
         } else if let Some(target) = protocols::webdav::WebdavTarget::from_internal(path) {
-            let shared = Self::webdav_source(path, &target, cache, profile)?;
+            let shared = Self::webdav_source(path, &target, cache)?;
             let reader = profile.reader(shared);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
+            ffmpeg::format::input_from_stream(
                 stream_io,
                 Some(&target.file_path),
                 Some(fast_probe_options()),
-                move || i.is_interrupted(),
             )
             .map_err(|e| e.to_string())?
         } else if path.contains(".m3u8") || path.starts_with("hls://") {
             let source = protocols::hls::HlsStreamSource::open(path)?;
-            variants = source
-                .variants()
-                .iter()
-                .map(|v| media_logic::codec::StreamVariant {
-                    resolution: v.resolution,
-                    frame_rate: v.frame_rate,
-                    codecs: v.codecs.clone(),
-                })
-                .collect();
             let stream_io = StreamIo::from_read_seek(source).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
-                stream_io,
-                Some(path),
-                Some(fast_probe_options()),
-                move || i.is_interrupted(),
-            )
-            .map_err(|e| e.to_string())?
+            ffmpeg::format::input_from_stream(stream_io, Some(path), Some(fast_probe_options()))
+                .map_err(|e| e.to_string())?
         } else if path.contains(".mpd") || path.starts_with("dash://") {
             let source = protocols::dash::DashStreamSource::open(path)?;
-            variants = source
-                .representations()
-                .iter()
-                .map(|r| media_logic::codec::StreamVariant {
-                    resolution: r.width.zip(r.height),
-                    frame_rate: r.frame_rate,
-                    codecs: r.codecs.clone(),
-                })
-                .collect();
             let stream_io = StreamIo::from_read_seek(source).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
-                stream_io,
-                Some(path),
-                Some(fast_probe_options()),
-                move || i.is_interrupted(),
-            )
-            .map_err(|e| e.to_string())?
+            ffmpeg::format::input_from_stream(stream_io, Some(path), Some(fast_probe_options()))
+                .map_err(|e| e.to_string())?
         } else if path.starts_with("https://") {
-            let shared = Self::https_source(path, cache, profile)?;
+            let shared = Self::https_source(path, cache)?;
             let reader = profile.reader(shared);
             network_stats = Some(reader.stats());
             let stream_io = StreamIo::from_read_seek(reader).map_err(|e| e.to_string())?;
-            let i = interrupt.clone();
-            ffmpeg::format::input_from_stream_with_interrupt(
-                stream_io,
-                Some(path),
-                Some(fast_probe_options()),
-                move || i.is_interrupted(),
-            )
-            .map_err(|e| e.to_string())?
+            ffmpeg::format::input_from_stream(stream_io, Some(path), Some(fast_probe_options()))
+                .map_err(|e| e.to_string())?
         } else {
-            let i = interrupt.clone();
-            ffmpeg::format::input_with_interrupt_and_dictionary(
-                &path,
-                move || i.is_interrupted(),
-                fast_probe_options(),
-            )
-            .map_err(|e| e.to_string())?
+            ffmpeg::format::input_with_dictionary(&path, fast_probe_options())
+                .map_err(|e| e.to_string())?
         };
 
         let mut video_streams = Vec::new();
@@ -349,8 +279,6 @@ impl Demuxer {
             subtitle_streams,
             network_stats,
             corrupt_packets: Arc::new(AtomicU64::new(0)),
-            variants,
-            interrupt,
         })
     }
 
@@ -364,13 +292,9 @@ impl Demuxer {
         path: &str,
         target: &protocols::sftp::SftpTarget,
         cache: Option<&mut ConnectionCache>,
-        profile: FetchProfile,
     ) -> Result<SharedRangeSource<protocols::sftp::SftpFileSource>, String> {
         let Some(cache) = cache else {
-            let source = match profile {
-                FetchProfile::Playback => protocols::sftp::SftpFileSource::open(target)?,
-                FetchProfile::Probe => protocols::sftp::SftpFileSource::open_for_probe(target)?,
-            };
+            let source = protocols::sftp::SftpFileSource::open(target)?;
             return Ok(SharedRangeSource::new(Arc::new(Mutex::new(source))));
         };
         if let ConnectionCache::Sftp(cached_path, conn) = cache {
@@ -389,13 +313,9 @@ impl Demuxer {
         path: &str,
         target: &protocols::smb::SmbTarget,
         cache: Option<&mut ConnectionCache>,
-        profile: FetchProfile,
     ) -> Result<SharedRangeSource<protocols::smb::SmbFileSource>, String> {
         let Some(cache) = cache else {
-            let source = match profile {
-                FetchProfile::Playback => protocols::smb::SmbFileSource::open(target)?,
-                FetchProfile::Probe => protocols::smb::SmbFileSource::open_for_probe(target)?,
-            };
+            let source = protocols::smb::SmbFileSource::open(target)?;
             return Ok(SharedRangeSource::new(Arc::new(Mutex::new(source))));
         };
         if let ConnectionCache::Smb(cached_path, conn) = cache {
@@ -413,13 +333,9 @@ impl Demuxer {
     fn https_source(
         path: &str,
         cache: Option<&mut ConnectionCache>,
-        profile: FetchProfile,
     ) -> Result<SharedRangeSource<protocols::http::HttpsRangeSource>, String> {
         let Some(cache) = cache else {
-            let source = match profile {
-                FetchProfile::Playback => protocols::http::HttpsRangeSource::new(path)?,
-                FetchProfile::Probe => protocols::http::HttpsRangeSource::new_for_probe(path)?,
-            };
+            let source = protocols::http::HttpsRangeSource::new(path)?;
             return Ok(SharedRangeSource::new(Arc::new(Mutex::new(source))));
         };
         if let ConnectionCache::Https(cached_path, conn) = cache {
@@ -437,13 +353,9 @@ impl Demuxer {
         path: &str,
         target: &protocols::webdav::WebdavTarget,
         cache: Option<&mut ConnectionCache>,
-        profile: FetchProfile,
     ) -> Result<SharedRangeSource<protocols::webdav::WebdavFileSource>, String> {
         let Some(cache) = cache else {
-            let source = match profile {
-                FetchProfile::Playback => protocols::webdav::WebdavFileSource::open(target)?,
-                FetchProfile::Probe => protocols::webdav::WebdavFileSource::open_for_probe(target)?,
-            };
+            let source = protocols::webdav::WebdavFileSource::open(target)?;
             return Ok(SharedRangeSource::new(Arc::new(Mutex::new(source))));
         };
         if let ConnectionCache::Webdav(cached_path, conn) = cache {
@@ -487,29 +399,20 @@ impl Demuxer {
     pub fn read_packet(&mut self) -> ReadPacketOutcome {
         let mut packet = ffmpeg::Packet::empty();
         loop {
-            if self.interrupt.is_interrupted() {
-                return ReadPacketOutcome::Cancelled;
-            }
             match packet.read(&mut self.input_context) {
                 Ok(()) => {
                     let idx = packet.stream();
                     return ReadPacketOutcome::Packet(idx, packet);
                 }
                 Err(ffmpeg::Error::Eof) => return ReadPacketOutcome::Eof,
-                Err(ffmpeg::Error::Exit) => return ReadPacketOutcome::Cancelled,
-                // Isolated corrupt packet - the demuxer can resynchronize
-                // (same behavior as the internal PacketIter).
+                // Pacote corrompido isolado — o demuxer consegue
+                // resincronizar (mesmo comportamento do PacketIter interno).
                 Err(ffmpeg::Error::InvalidData) => {
                     self.corrupt_packets
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                Err(e) => {
-                    if self.interrupt.is_interrupted() {
-                        return ReadPacketOutcome::Cancelled;
-                    }
-                    return ReadPacketOutcome::Error(e.to_string());
-                }
+                Err(e) => return ReadPacketOutcome::Error(e.to_string()),
             }
         }
     }

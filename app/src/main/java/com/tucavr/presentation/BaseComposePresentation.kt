@@ -2,20 +2,11 @@ package com.tucavr.presentation
 
 import android.app.Presentation
 import android.content.Context
-import android.content.res.Configuration
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -28,7 +19,6 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import com.tucavr.LanguagePreferenceStore
 import com.tucavr.debug.VRLog
 
 /**
@@ -55,8 +45,6 @@ abstract class BaseComposePresentation(
     private val effectiveViewModelStoreOwner: ViewModelStoreOwner = parentViewModelStoreOwner ?: this
     private val effectiveSavedStateRegistryOwner: SavedStateRegistryOwner = parentSavedStateRegistryOwner ?: this
 
-    private var uiContext by mutableStateOf(localizedContext())
-
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
 
@@ -68,13 +56,6 @@ abstract class BaseComposePresentation(
 
     @Composable
     abstract fun PresentationContent()
-
-    /** Re-reads the app language, so the content switches language without rebuilding the panel. */
-    fun refreshLocalization() {
-        uiContext = localizedContext()
-    }
-
-    private fun localizedContext(): Context = LanguagePreferenceStore(super.getContext()).createPresentationUiContext(super.getContext())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,23 +73,10 @@ abstract class BaseComposePresentation(
         }
 
         val composeView =
-            ComposeView(uiContext).apply {
+            ComposeView(context).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setContent {
-                    val localized = uiContext
-                    // The view's own configuration keeps following the window; only the locale is replaced.
-                    val outerConfiguration = LocalConfiguration.current
-                    val configuration =
-                        remember(outerConfiguration, localized) {
-                            Configuration(outerConfiguration).apply { setLocales(localized.resources.configuration.locales) }
-                        }
-                    CompositionLocalProvider(
-                        LocalContext provides localized,
-                        LocalConfiguration provides configuration,
-                        LocalResources provides localized.resources,
-                    ) {
-                        PresentationContent()
-                    }
+                    PresentationContent()
                 }
             }
 

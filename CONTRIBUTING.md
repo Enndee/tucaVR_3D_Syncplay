@@ -41,12 +41,13 @@ Follow the [Requirements and Installation sections of the README](README.md#-get
 ```sh
 git clone https://github.com/bgluis/tucaVR.git
 cd tucaVR
-./scripts/setup-deps.sh     # clones ffmpeg-android-maker and downloads the Meta SDK
+# If the Meta SDK is absent, export its immutable archive URL and published SHA-256 first.
+./scripts/setup-deps.sh
 ```
 
 Two things commonly trip people up on the first build:
 
-1. **The Meta OpenXR SDK is not in the repository.** `./scripts/setup-deps.sh` downloads the latest public GitHub release into `sdk/meta-openxr-sdk/`. Without it, the native C++ layer will not compile.
+1. **The Meta OpenXR SDK is not in the repository.** `./scripts/setup-deps.sh` requires `META_OPENXR_SDK_URL` (an immutable, versioned archive URL) and `META_OPENXR_SDK_SHA256` (the published 64-character SHA-256) when `sdk/meta-openxr-sdk/` is absent. It rejects mutable `latest` URLs and verifies the archive before extraction. Do not substitute an unverified digest; archive integrity alone does not freeze all build dependencies.
 2. **FFmpeg has to be cross-compiled once** before the Rust build can link against it (see step 4 in the README). It takes several minutes but only needs to happen once.
 
 If you only intend to touch `protocols` or `media-logic`, you can skip both: those crates build and test with plain `cargo test` on any host.
@@ -120,7 +121,7 @@ cd rust && cargo test -p media-logic sync::tests::some_test_name
 # Requires g++ and libopenxr-dev (installed via apt-get install libopenxr-dev)
 ./scripts/test-native-host.sh
 
-# Run all host test suites at once (Rust + C++ host + Kotlin JVM + brand assets; no lint)
+# Run all host test suites at once (Rust + C++ host + Kotlin JVM; no lint)
 make test
 ```
 
@@ -150,7 +151,7 @@ There are also longer-running scripts for stability and memory work: `scripts/so
 2. Target `develop` unless you are fixing something that must go straight to a release.
 3. Fill in the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) — in particular the "How has this been tested?" section, including whether you tested on a real headset.
 4. For anything visual, attach a screenshot or a short clip captured from the Quest. Describing a rendering change in prose rarely survives review.
-5. CI (`.github/workflows/main.yml`) runs parallel jobs, and on pull requests a path filter (`changes`) skips the ones your diff cannot affect: `security-and-workflows` (actionlint, cargo-deny advisories/licenses/bans/sources, gitleaks; both cargo-deny and gitleaks block the build, with test-fixture secrets allowlisted in `.gitleaks.toml`), `rust-checks` (`cargo fmt --check`, clippy with `-D warnings`, `cargo test`), `cpp-checks` (clang-format, shader validation, ASan host tests), `android-checks` (`ktlintCheck`, Android Lint, `testDebugUnitTest`) and `markdown-checks` (markdownlint). `ci-gate` is the single required check. The full native build (`build-apk`) runs in a separate gated job that builds the Quest 3 APK.
+5. CI (`.github/workflows/main.yml`) runs parallel jobs, and on pull requests a path filter (`changes`) skips the ones your diff cannot affect: `security-and-workflows` (actionlint, cargo-deny licenses/bans/sources, gitleaks), `rust-checks` (`cargo fmt --check`, clippy with `-D warnings`, `cargo test`), `cpp-checks` (clang-format, shader validation, ASan host tests), `android-checks` (`ktlintCheck`, Android Lint, `testDebugUnitTest`) and `markdown-checks` (markdownlint). `ci-gate` is the single required check. The full native build (`build-apk`) runs in a separate gated job that builds the Quest 3 APK.
 
 Small, focused pull requests get reviewed much faster than large ones. If you are planning something substantial — a new protocol, a rendering change, a new phase task — open an issue first so the approach can be discussed before you invest the time.
 

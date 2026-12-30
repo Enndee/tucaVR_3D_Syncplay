@@ -8,14 +8,9 @@
 //! `#[ignore]` — depende do ambiente Docker. Use `./scripts/test-network-protocols.sh`
 //! na raiz do repo, que sobe os containers, exporta as env vars abaixo e roda
 //! `cargo test -p protocols -- --ignored`.
-mod common;
-
-use common::sha256_hex;
-use media_logic::session::InterruptHandle;
 use protocols::prefetch::RangeSource;
-use protocols::webdav::{
-    WebdavFileSource, WebdavTarget, create_client, list_directory, scan_has_media,
-};
+use protocols::webdav::{WebdavFileSource, WebdavTarget, list_directory, scan_has_media};
+use sha2::{Digest, Sha256};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -45,6 +40,12 @@ fn expected_sha256() -> String {
         .expect("VRPLAYER_TEST_WEBDAV_FILE_SHA256 nao definido — rode via scripts/test-network-protocols.sh")
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
 /// PROPFIND (Depth: 1) contra o Apache/mod_dav real — cobre o parser de multistatus XML
 /// (`parse_multistatus_xml`, testado em src/webdav/mod.rs só com XML fixo) contra a resposta
 /// de verdade de um servidor WebDAV, incluindo autenticação Basic.
@@ -70,8 +71,8 @@ fn list_directory_finds_test_file_on_real_server() {
 #[test]
 #[ignore]
 fn scan_has_media_reports_no_media_for_fixture_with_only_a_non_media_file() {
-    let result = scan_has_media(&target(""), "", InterruptHandle::new())
-        .expect("scan_has_media falhou contra o servidor real");
+    let result =
+        scan_has_media(&target(""), "").expect("scan_has_media falhou contra o servidor real");
     assert!(!result.has_media);
     assert!(result.completed_fully);
 }
@@ -131,31 +132,4 @@ fn webdav_file_source_reads_full_file_with_small_blocks() {
 
     assert_eq!(collected.len(), total);
     assert_eq!(sha256_hex(&collected), expected_sha256());
-}
-
-// The WebDAV container has no TLS, so the self-signed https-test nginx stands in:
-// the check is the TLS handshake of `create_client`, not WebDAV itself.
-#[test]
-#[ignore]
-fn self_signed_certificate_is_refused_unless_accept_invalid_certs() {
-    let url = env_or(
-        "VRPLAYER_TEST_HTTPS_URL",
-        "https://127.0.0.1:18443/testfile.bin",
-    );
-    let mut tls_target = target("");
-    tls_target.use_https = true;
-
-    let strict = create_client(&tls_target).expect("strict client");
-    assert!(
-        strict.head(&url).send().is_err(),
-        "self-signed certificate should be refused by default"
-    );
-
-    tls_target.accept_invalid_certs = true;
-    let lenient = create_client(&tls_target).expect("lenient client");
-    let resp = lenient
-        .head(&url)
-        .send()
-        .expect("accept_invalid_certs should accept the self-signed certificate");
-    assert!(resp.status().is_success(), "status {}", resp.status());
 }

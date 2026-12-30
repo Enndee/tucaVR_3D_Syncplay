@@ -27,7 +27,6 @@ import com.tucavr.filebrowser.MediaEntry
 import com.tucavr.filebrowser.MediaFilterEngine
 import com.tucavr.filebrowser.MediaMetadataReader
 import com.tucavr.filebrowser.MediaTypeFilter
-import com.tucavr.filebrowser.NativeCancellation
 import com.tucavr.filebrowser.NetworkDirectoryLoader
 import com.tucavr.filebrowser.NetworkDirectoryState
 import com.tucavr.filebrowser.NetworkThumbnailGenerator
@@ -36,7 +35,6 @@ import com.tucavr.filebrowser.canReuseBrowser
 import com.tucavr.filebrowser.sortMediaEntries
 import com.tucavr.navigation.Destination
 import com.tucavr.navigation.PlaybackSource
-import com.tucavr.network.NetworkError
 import com.tucavr.network.SavedServer
 import com.tucavr.network.SavedServerDao
 import com.tucavr.network.ServerProtocol
@@ -65,7 +63,7 @@ class NetworkNfsScreen(
     var browsePath: String = ""
 
     private val directoryLoader = NetworkDirectoryLoader(scope)
-    private val folderConfigStore = FolderConfigStore.getInstance(context)
+    private val folderConfigStore = FolderConfigStore(context)
     private var adapter: FileAdapter? = null
     private var recyclerView: RecyclerView? = null
     private var rootLayout: LinearLayout? = null
@@ -169,7 +167,7 @@ class NetworkNfsScreen(
                             statusText.text =
                                 context.getString(
                                     R.string.network_nfs_form_status_error_format,
-                                    NetworkError.userMessage(context, result),
+                                    result.removePrefix("ERROR:"),
                                 )
                         } else {
                             val firstExport = result.lines().firstOrNull { it.isNotBlank() }
@@ -212,7 +210,7 @@ class NetworkNfsScreen(
                             statusText.text =
                                 context.getString(
                                     R.string.network_nfs_form_status_error_format,
-                                    NetworkError.userMessage(context, result),
+                                    result.removePrefix("ERROR:"),
                                 )
                         } else {
                             statusText.text = context.getString(R.string.network_nfs_form_status_connected)
@@ -486,11 +484,7 @@ class NetworkNfsScreen(
     ) {
         directoryLoader.loadDirectory(
             forceRefresh = forceRefresh,
-            historyBatchFor = { entries ->
-                activity.historyTracker.findExistingForMediaEntries(entries) { entry ->
-                    PlaybackSource.Nfs(server, entry.path, entry.sizeBytes)
-                }
-            },
+            historyFor = { entry -> activity.historyTracker.findExisting(PlaybackSource.Nfs(server, entry.path, entry.sizeBytes)) },
             path = browsePath,
             fetchRaw = {
                 activity.nativeNfsListDirectory(server.host, server.port, server.path, browsePath, 3)
@@ -501,11 +495,7 @@ class NetworkNfsScreen(
                     sourceKind = "nfs",
                     folderKeyFor = { entry -> CacheKeys.forFolder("nfs", server.host, server.port, server.path, entry.path) },
                     scanFnFor = { entry ->
-                        {
-                            NativeCancellation.run(activity::nativeCancelFolderScan) { cancelToken ->
-                                activity.nativeNfsScanFolderHasMedia(server.host, server.port, server.path, entry.path, 3, cancelToken)
-                            }
-                        }
+                        { activity.nativeNfsScanFolderHasMedia(server.host, server.port, server.path, entry.path, 3) }
                     },
                 ),
             onStateChange = { state ->
@@ -521,7 +511,7 @@ class NetworkNfsScreen(
             }
             is NetworkDirectoryState.Error -> {
                 cachedRawEntries = emptyList()
-                val msg = context.getString(R.string.network_nfs_form_status_error_format, NetworkError.userMessage(context, state.message))
+                val msg = context.getString(R.string.network_nfs_form_status_error_format, state.message)
                 countLabel?.text = msg
                 emptyLabel?.text = msg
                 clearFiltersButton?.visibility = View.GONE

@@ -73,18 +73,15 @@ pub mod host_key;
 pub mod uri;
 
 pub use host_key::{
-    HostKeyError, compute_fingerprint, key_type, normalize_fingerprint,
-    verify_host_key_fingerprint, verify_server_public_key,
+    HostKeyError, compute_fingerprint, normalize_fingerprint, verify_host_key_fingerprint,
+    verify_server_public_key,
 };
 pub use uri::{SftpTarget, is_sftp_uri, redact};
 
-use crate::SourceRuntime;
 use crate::chunking::split_range;
-use crate::folder_scan::{FolderWalk, ScanResult, WalkEntry, until_cancelled};
 use crate::prefetch::RangeSource;
 use crate::session_pool::{MAX_IDLE_PER_KEY, PoolKey, SESSION_TTL, SessionPool};
 use futures_util::future::join_all;
-use media_logic::session::InterruptHandle;
 use russh::Disconnect;
 use russh::client::{self, Handler};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -137,6 +134,9 @@ const SFTP_WINDOW_CHUNKS: usize = 16;
 /// reabrir arquivo) so pra refazer os mesmos ~12MB do zero.
 const SFTP_CHUNK_RETRY_ATTEMPTS: usize = 2;
 
+/// Timeout maximo para handshake TCP e negociacao/autenticacao SSH.
+const SFTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Tempo maximo sem NENHUM chunk da janela concluir antes de tratar como stall
 /// de rede (o chamador reconecta). Mede progresso, nao a duracao de cada
 /// chunk: assim a vazao minima tolerada nao depende do tamanho da janela, e
@@ -153,12 +153,7 @@ const SFTP_CHUNK_RETRY_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Realiza a verificacao da host key do servidor (T6.2 / #57 TOFU).
 struct SftpHandler {
     expected_fingerprint: Option<String>,
-    check_result: Arc<std::sync::Mutex<Option<HostKeyCheck>>>,
-}
-
-struct HostKeyCheck {
-    result: Result<String, HostKeyError>,
-    key_type: String,
+    check_result: Arc<std::sync::Mutex<Option<Result<String, HostKeyError>>>>,
 }
 
 impl Handler for SftpHandler {
@@ -168,14 +163,10 @@ impl Handler for SftpHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let result =
-            verify_server_public_key(self.expected_fingerprint.as_deref(), server_public_key);
-        let ok = result.is_ok();
+        let res = verify_server_public_key(self.expected_fingerprint.as_deref(), server_public_key);
+        let ok = res.is_ok();
         if let Ok(mut lock) = self.check_result.lock() {
-            *lock = Some(HostKeyCheck {
-                result,
-                key_type: key_type(server_public_key),
-            });
+            *lock = Some(res);
         }
         Ok(ok)
     }
@@ -214,15 +205,13 @@ async fn connect_nodelay(
         Ok(handle) => Ok(handle),
         Err(e) => {
             if let Ok(guard) = check_result.lock() {
-                match guard.as_ref().map(|check| (&check.result, &check.key_type)) {
-                    Some((Err(HostKeyError::NeedsConfirmation { fingerprint }), key_type)) => {
-                        // The fingerprint stays the first token: `probe_server_fingerprint` and
-                        // the Kotlin parser (`SftpHostKeyStatus`) both read it that way.
+                match &*guard {
+                    Some(Err(HostKeyError::NeedsConfirmation { fingerprint })) => {
                         return Err(format!(
-                            "HOST_KEY_CONFIRM:{fingerprint} type={key_type} needs confirmation: {fingerprint}"
+                            "HOST_KEY_CONFIRM:{fingerprint} needs confirmation: {fingerprint}"
                         ));
                     }
-                    Some((Err(HostKeyError::IdentityChanged { expected, actual }), _)) => {
+                    Some(Err(HostKeyError::IdentityChanged { expected, actual })) => {
                         return Err(format!(
                             "HOST_KEY_CHANGED:expected {expected}, server presented {actual} server identity changed: expected fingerprint {expected}, server presented {actual}"
                         ));
@@ -242,8 +231,7 @@ async fn connect_and_auth(
     keepalive: bool,
 ) -> Result<client::Handle<SftpHandler>, String> {
     t.validate()?;
-    let timeout = crate::connect_timeout();
-    tokio::time::timeout(timeout, async {
+    tokio::time::timeout(SFTP_CONNECT_TIMEOUT, async {
         let mut session = match connect_nodelay(t, keepalive).await {
             Ok(session) => {
                 log::info!(
@@ -294,7 +282,7 @@ async fn connect_and_auth(
     .map_err(|_| {
         format!(
             "SFTP: timeout de conexao/autenticacao apos {}s",
-            timeout.as_secs()
+            SFTP_CONNECT_TIMEOUT.as_secs()
         )
     })?
 }
@@ -496,66 +484,71 @@ pub fn list_directory(t: &SftpTarget, path: &str) -> Result<Vec<SftpDirEntry>, S
     })
 }
 
-/// Breadth-first folder walk checking for media files (see `crate::folder_scan`), on one session
-/// from the pool. Each listing is raced against `cancel`.
+/// Recursive folder walk checking for media files, using a dedicated session from the pool.
 pub fn scan_has_media(
     t: &SftpTarget,
     path: &str,
-    cancel: InterruptHandle,
-) -> Result<ScanResult, String> {
+) -> Result<crate::folder_scan::ScanResult, String> {
     crate::POOL_RUNTIME.block_on(async {
+        let deadline = crate::folder_scan::deadline_from_now();
+
         let start = if path.is_empty() {
             ".".to_string()
         } else {
             path.to_string()
         };
-        let mut walk = FolderWalk::new(start.clone(), cancel.clone());
-        let Some(first) = until_cancelled(read_dir_on_session(t, &start), &cancel).await else {
-            walk.abandon();
-            return Ok(walk.result());
-        };
-        let (session, first_entries) = first?;
+        let (session, first_entries) = read_dir_on_session(t, &start).await?;
 
         let mut pending_entries = Some(first_entries);
-        while let Some(current) = walk.next_dir() {
+        let mut stack = vec![start];
+        let (mut found, mut timed_out, mut skipped_unreadable) = (false, false, false);
+
+        while let Some(current) = stack.pop() {
+            if std::time::Instant::now() > deadline {
+                timed_out = true;
+                break;
+            }
             let entries = match pending_entries.take() {
                 Some(entries) => entries,
-                None => match until_cancelled(session.sftp.read_dir(&current), &cancel).await {
-                    Some(Ok(e)) => e,
-                    Some(Err(_)) => {
-                        walk.skip_unreadable();
+                None => match session.sftp.read_dir(&current).await {
+                    Ok(e) => e,
+                    Err(_) => {
+                        skipped_unreadable = true;
                         continue;
-                    }
-                    None => {
-                        walk.abandon();
-                        break;
                     }
                 },
             };
-            walk.visit(entries.map(|entry| {
+            for entry in entries {
+                let metadata = entry.metadata();
                 let name = entry.file_name();
-                if entry.metadata().file_type().is_dir() {
-                    WalkEntry::Dir(if current == "." {
+                if metadata.file_type().is_dir() {
+                    let child = if current == "." {
                         name
                     } else {
                         format!("{}/{}", current, name)
-                    })
+                    };
+                    stack.push(child);
                 } else if crate::folder_scan::is_media_filename(&name) {
-                    WalkEntry::Media
-                } else {
-                    WalkEntry::Other
+                    found = true;
+                    break;
                 }
-            }));
+            }
+            if found {
+                break;
+            }
         }
 
-        // A failed listing may mean the session died, and an abandoned one may still have a reply
-        // in flight: neither goes back to the pool.
-        if walk.skipped_unreadable() || walk.was_cancelled() {
+        // A failed listing may mean the session died: do not give it back to the pool.
+        if skipped_unreadable {
             dispose(vec![session]);
         } else {
             checkin(t, session);
         }
-        Ok(walk.result())
+        Ok(crate::folder_scan::ScanResult::from_walk(
+            found,
+            timed_out,
+            skipped_unreadable,
+        ))
     })
 }
 
@@ -569,7 +562,7 @@ pub fn scan_has_media(
 /// tempo de vida do `PrefetchReader` que envolve isto. Keepalive fica ligado
 /// (doc, secao 6): playback pode durar horas e o Wi-Fi do Quest cai.
 pub struct SftpFileSource {
-    runtime: SourceRuntime,
+    runtime: Runtime,
     /// Guardado para poder reabrir do zero em `reconnect()` sem o chamador
     /// precisar reconstruir um `SftpFileSource` inteiro apos um erro
     /// transiente de rede.
@@ -578,9 +571,6 @@ pub struct SftpFileSource {
     raw: Option<RawSftpSession>,
     handle: Option<String>,
     size: u64,
-    /// Set by `open_for_probe`: the pooled SSH connection `raw` is a channel of, handed back on
-    /// drop. `session` stays `None` meanwhile.
-    pooled: Option<SftpPooledSession>,
 }
 
 impl SftpFileSource {
@@ -589,50 +579,12 @@ impl SftpFileSource {
         let target = t.clone();
         let (session, raw, handle, size) = runtime.block_on(Self::connect_open(&target))?;
         Ok(Self {
-            runtime: SourceRuntime::Own(runtime),
+            runtime,
             target,
             session: Some(session),
             raw: Some(raw),
             handle: Some(handle),
             size,
-            pooled: None,
-        })
-    }
-
-    /// Like `open`, as a new SFTP channel on an SSH connection from the pool shared with listings
-    /// and folder scans, so a thumbnail probe skips the TCP connect, key exchange and
-    /// authentication. A pooled connection that fails to open the file (dead after a server
-    /// restart) is replaced by a fresh one.
-    pub fn open_for_probe(t: &SftpTarget) -> Result<Self, String> {
-        let (pooled, raw, handle, size) = crate::POOL_RUNTIME.block_on(async {
-            if let Some(pooled) = checkout(t) {
-                match Self::open_file_on(&pooled.session, t).await {
-                    Ok((raw, handle, size)) => return Ok((pooled, raw, handle, size)),
-                    Err(e) => {
-                        log::warn!(
-                            "SFTP: probe open failed on a pooled session ({e}), reconnecting..."
-                        );
-                        dispose(vec![pooled]);
-                    }
-                }
-            }
-            let pooled = SftpPooledSession::connect(t).await?;
-            match Self::open_file_on(&pooled.session, t).await {
-                Ok((raw, handle, size)) => Ok((pooled, raw, handle, size)),
-                Err(e) => {
-                    dispose(vec![pooled]);
-                    Err(e)
-                }
-            }
-        })?;
-        Ok(Self {
-            runtime: SourceRuntime::Pool,
-            target: t.clone(),
-            session: None,
-            raw: Some(raw),
-            handle: Some(handle),
-            size,
-            pooled: Some(pooled),
         })
     }
 
@@ -640,31 +592,16 @@ impl SftpFileSource {
         t: &SftpTarget,
     ) -> Result<(client::Handle<SftpHandler>, RawSftpSession, String, u64), String> {
         let session = connect_and_auth(t, true).await?;
-        match Self::open_file_on(&session, t).await {
-            Ok((raw, handle, size)) => Ok((session, raw, handle, size)),
-            Err(e) => {
-                disconnect_best_effort(&session).await;
-                Err(e)
-            }
-        }
-    }
-
-    /// Opens a raw SFTP channel on `session` and the file `t.path` in it.
-    async fn open_file_on(
-        session: &client::Handle<SftpHandler>,
-        t: &SftpTarget,
-    ) -> Result<(RawSftpSession, String, u64), String> {
-        let timeout = crate::connect_timeout();
-        let raw = tokio::time::timeout(timeout, open_raw_sftp(session))
+        let raw = tokio::time::timeout(SFTP_CONNECT_TIMEOUT, open_raw_sftp(&session))
             .await
             .map_err(|_| {
                 format!(
                     "SFTP: timeout ao abrir subsistema SFTP apos {}s",
-                    timeout.as_secs()
+                    SFTP_CONNECT_TIMEOUT.as_secs()
                 )
             })??;
         let handle = tokio::time::timeout(
-            timeout,
+            SFTP_CONNECT_TIMEOUT,
             raw.open(t.path.as_str(), OpenFlags::READ, FileAttributes::empty()),
         )
         .await
@@ -672,7 +609,7 @@ impl SftpFileSource {
             format!(
                 "SFTP: timeout ao abrir arquivo {} apos {}s",
                 t.path,
-                timeout.as_secs()
+                SFTP_CONNECT_TIMEOUT.as_secs()
             )
         })?
         .map_err(|e| {
@@ -680,13 +617,13 @@ impl SftpFileSource {
             e.to_string()
         })?
         .handle;
-        let size = tokio::time::timeout(timeout, raw.fstat(handle.as_str()))
+        let size = tokio::time::timeout(SFTP_CONNECT_TIMEOUT, raw.fstat(handle.as_str()))
             .await
             .map_err(|_| {
                 format!(
                     "SFTP: timeout ao obter tamanho de {} apos {}s",
                     t.path,
-                    timeout.as_secs()
+                    SFTP_CONNECT_TIMEOUT.as_secs()
                 )
             })?
             .map_err(|e| {
@@ -696,7 +633,7 @@ impl SftpFileSource {
             .attrs
             .len();
         log::info!("SFTP: arquivo aberto {} ({size} bytes)", t.path);
-        Ok((raw, handle, size))
+        Ok((session, raw, handle, size))
     }
 
     /// Reabre a sessao SSH + o handle do arquivo do zero, no mesmo caminho.
@@ -714,9 +651,6 @@ impl SftpFileSource {
         // best-effort, o socket provavelmente ja caiu de qualquer forma.
         self.raw = None;
         self.session = None;
-        if let Some(pooled) = self.pooled.take() {
-            dispose(vec![pooled]);
-        }
 
         let target = self.target.clone();
         let (session, raw, handle, size) = self.runtime.block_on(Self::connect_open(&target))?;
@@ -1018,26 +952,14 @@ impl Drop for SftpFileSource {
         let handle = self.handle.take();
         let raw = self.raw.take();
         let session = self.session.take();
-        let closed = self.runtime.block_on(async {
-            let closed = match (raw.as_ref(), handle) {
-                (Some(raw), Some(handle)) => raw.close(handle).await.is_ok(),
-                _ => false,
-            };
+        self.runtime.block_on(async {
+            if let (Some(raw), Some(handle)) = (raw.as_ref(), handle) {
+                let _ = raw.close(handle).await;
+            }
             if let Some(session) = session {
                 disconnect_best_effort(&session).await;
             }
-            closed
         });
-        // The probe's channel closes with `raw`; the SSH connection under it goes back to the pool
-        // unless closing the file failed (`reconnect` already disposed it after a failed read).
-        drop(raw);
-        if let Some(pooled) = self.pooled.take() {
-            if closed {
-                checkin(&self.target, pooled);
-            } else {
-                dispose(vec![pooled]);
-            }
-        }
     }
 }
 

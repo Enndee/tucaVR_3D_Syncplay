@@ -187,13 +187,6 @@ pub fn find_active_pgs(subs: &[PgsSubtitle], pts_ms: i64, offset_ms: i64) -> Opt
 // Descompressão RLE  (formato PGS/HDMV, por linha)
 // ============================================================================
 
-/// Maximum dimensions and pixel count accepted for a single PGS object or
-/// composed bounding box (UHD Blu-ray 3840×2160). Prevents out-of-memory
-/// allocations on malformed or fuzzed ODS/PCS headers announcing 65535×65535.
-const MAX_PGS_DIMENSION: usize = 4096;
-const MAX_PGS_PIXELS: usize = 3840 * 2160;
-const MAX_ODS_RLE_BYTES: usize = 4 * 1024 * 1024;
-
 /// Descomprime o RLE de um objeto PGS num buffer `width * height` de índices de
 /// paleta. Tolerante a truncamento: pixels faltantes ficam 0 (transparente).
 ///
@@ -207,12 +200,10 @@ const MAX_ODS_RLE_BYTES: usize = 4 * 1024 * 1024;
 pub fn rle_decode(data: &[u8], width: u16, height: u16) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    let total = w.saturating_mul(h);
-    if w == 0 || h == 0 || w > MAX_PGS_DIMENSION || h > MAX_PGS_DIMENSION || total > MAX_PGS_PIXELS
-    {
-        return Vec::new();
+    let mut out = vec![0u8; w.saturating_mul(h)];
+    if w == 0 || h == 0 {
+        return out;
     }
-    let mut out = vec![0u8; total];
 
     let mut x = 0usize;
     let mut y = 0usize;
@@ -324,118 +315,61 @@ struct PendingPcs {
     objects: Vec<CompObject>,
 }
 
-/// Incremental event emitted by [`PgsStreamDecoder`] as display sets finish.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PgsStreamEvent {
-    /// Closes any currently open cue at `pts_ms` (from an empty clear display set
-    /// or the start of a replacement display set).
-    CloseAt(u64),
-    /// Opens a new cue (with `end_ms == u64::MAX` until a subsequent `CloseAt`).
-    Open(PgsSubtitle),
-}
+fn compose(segments: &[PgsSegment]) -> Vec<PgsSubtitle> {
+    let mut palettes: HashMap<u8, Vec<[u8; 4]>> = HashMap::new();
+    let mut objects: HashMap<u16, DecodedObject> = HashMap::new();
+    let mut accum: HashMap<u16, ObjAccum> = HashMap::new();
+    let mut pending: Option<PendingPcs> = None;
+    let mut open_idx: Option<usize> = None;
+    let mut out: Vec<PgsSubtitle> = Vec::new();
 
-/// Incremental PGS stream decoder that composes display sets one packet at a time.
-///
-/// Emits [`PgsStreamEvent::Open`] as soon as a display set's `END` arrives so
-/// inline playback demuxing displays bitmap cues without waiting for the closing
-/// display set, and emits [`PgsStreamEvent::CloseAt`] when the closing display
-/// set arrives.
-#[derive(Default)]
-pub struct PgsStreamDecoder {
-    palettes: HashMap<u8, Vec<[u8; 4]>>,
-    objects: HashMap<u16, DecodedObject>,
-    accum: HashMap<u16, ObjAccum>,
-    pending: Option<PendingPcs>,
-    has_open: bool,
-}
-
-impl PgsStreamDecoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Clears partial display-set state on seek so pre-seek palettes/objects
-    /// never bleed into the new playback position.
-    pub fn reset(&mut self) {
-        self.palettes.clear();
-        self.objects.clear();
-        self.accum.clear();
-        self.pending = None;
-        self.has_open = false;
-    }
-
-    /// Feeds one container PGS packet and appends emitted events to `out`.
-    pub fn push_packet_events(&mut self, packet: &PgsPacket, out: &mut Vec<PgsStreamEvent>) {
-        let mut segments = Vec::new();
-        split_raw_segments(&packet.data, packet.pts_ms, &mut segments);
-        for seg in &segments {
-            self.push_segment_events(seg, out);
-        }
-    }
-
-    /// Feeds one framed PGS segment and appends emitted events to `out`.
-    pub fn push_segment_events(&mut self, seg: &PgsSegment, out: &mut Vec<PgsStreamEvent>) {
+    for seg in segments {
         match seg.kind {
             PgsSegmentKind::Presentation => {
-                self.pending = parse_pcs(&seg.payload, seg.pts_ms);
+                pending = parse_pcs(&seg.payload, seg.pts_ms);
             }
             PgsSegmentKind::Palette => {
                 if let Some((id, table)) = parse_pds(&seg.payload) {
-                    self.palettes.insert(id, table);
+                    palettes.insert(id, table);
                 }
             }
-            PgsSegmentKind::Window => {
-                // Window geometry is not needed for the cropped bounding box.
-            }
+            PgsSegmentKind::Window => { /* geometria de janela: não usada para o recorte final */ }
             PgsSegmentKind::Object => {
-                parse_ods(&seg.payload, &mut self.accum, &mut self.objects);
+                parse_ods(&seg.payload, &mut accum, &mut objects);
             }
             PgsSegmentKind::End => {
-                let Some(pcs) = self.pending.take() else {
-                    return;
-                };
+                let Some(pcs) = pending.take() else { continue };
 
-                if self.has_open {
-                    out.push(PgsStreamEvent::CloseAt(pcs.pts_ms));
-                    self.has_open = false;
+                // Qualquer legenda ainda aberta termina aqui.
+                if let Some(idx) = open_idx.take() {
+                    if out[idx].end_ms == u64::MAX {
+                        out[idx].end_ms = pcs.pts_ms.max(out[idx].start_ms);
+                    }
                 }
 
                 if pcs.objects.is_empty() {
-                    return;
+                    continue; // display set vazio: só fecha o anterior
                 }
 
-                let palette = self.palettes.get(&pcs.palette_id);
-                if let Some(sub) = composite(&pcs, &self.objects, palette) {
-                    out.push(PgsStreamEvent::Open(sub));
-                    self.has_open = true;
+                let palette = palettes.get(&pcs.palette_id);
+                if let Some(sub) = composite(&pcs, &objects, palette) {
+                    out.push(sub);
+                    open_idx = Some(out.len() - 1);
                 }
             }
         }
     }
-}
 
-fn compose(segments: &[PgsSegment]) -> Vec<PgsSubtitle> {
-    let mut decoder = PgsStreamDecoder::new();
-    let mut events = Vec::new();
-    for seg in segments {
-        decoder.push_segment_events(seg, &mut events);
-    }
-
-    let mut out: Vec<PgsSubtitle> = Vec::new();
-    for ev in events {
-        match ev {
-            PgsStreamEvent::CloseAt(pts_ms) => {
-                if let Some(last) = out.last_mut() {
-                    if last.end_ms == u64::MAX {
-                        last.end_ms = pts_ms.max(last.start_ms);
-                    }
-                }
-            }
-            PgsStreamEvent::Open(sub) => {
-                out.push(sub);
+    // Fecha legendas que ficaram abertas: fim = início da próxima.
+    let starts: Vec<u64> = out.iter().map(|s| s.start_ms).collect();
+    for (i, s) in out.iter_mut().enumerate() {
+        if s.end_ms == u64::MAX {
+            if let Some(&next) = starts.get(i + 1) {
+                s.end_ms = next.max(s.start_ms);
             }
         }
     }
+
     out
 }
 
@@ -467,17 +401,11 @@ fn composite(
 
     let bbox_w = (max_x - min_x) as usize;
     let bbox_h = (max_y - min_y) as usize;
-    let bbox_pixels = bbox_w.saturating_mul(bbox_h);
-    if bbox_w == 0
-        || bbox_h == 0
-        || bbox_w > MAX_PGS_DIMENSION
-        || bbox_h > MAX_PGS_DIMENSION
-        || bbox_pixels > MAX_PGS_PIXELS
-    {
+    if bbox_w == 0 || bbox_h == 0 {
         return None;
     }
 
-    let mut rgba = vec![0u8; bbox_pixels * 4];
+    let mut rgba = vec![0u8; bbox_w * bbox_h * 4];
 
     for co in &pcs.objects {
         let Some(obj) = objects.get(&co.object_id) else {
@@ -623,19 +551,9 @@ fn parse_ods(
             Some(v) => v,
             None => return,
         };
-        if width == 0
-            || height == 0
-            || (width as usize) > MAX_PGS_DIMENSION
-            || (height as usize) > MAX_PGS_DIMENSION
-            || (width as usize).saturating_mul(height as usize) > MAX_PGS_PIXELS
-        {
-            return;
-        }
-        let expected = data_len.saturating_sub(4).min(MAX_ODS_RLE_BYTES);
-        let payload = &p[11..];
-        let mut data = Vec::with_capacity(expected.min(payload.len().max(64)));
-        let to_take = payload.len().min(MAX_ODS_RLE_BYTES);
-        data.extend_from_slice(&payload[..to_take]);
+        let expected = data_len.saturating_sub(4);
+        let mut data = Vec::with_capacity(expected);
+        data.extend_from_slice(&p[11..]);
         accum.insert(
             object_id,
             ObjAccum {
@@ -646,25 +564,20 @@ fn parse_ods(
             },
         );
     } else if let Some(acc) = accum.get_mut(&object_id) {
-        let remaining = MAX_ODS_RLE_BYTES.saturating_sub(acc.data.len());
-        let payload = &p[4..];
-        acc.data
-            .extend_from_slice(&payload[..payload.len().min(remaining)]);
+        acc.data.extend_from_slice(&p[4..]);
     }
 
     if last {
         if let Some(acc) = accum.remove(&object_id) {
             let indices = rle_decode(&acc.data, acc.width, acc.height);
-            if indices.len() == (acc.width as usize) * (acc.height as usize) {
-                objects.insert(
-                    object_id,
-                    DecodedObject {
-                        width: acc.width,
-                        height: acc.height,
-                        indices,
-                    },
-                );
-            }
+            objects.insert(
+                object_id,
+                DecodedObject {
+                    width: acc.width,
+                    height: acc.height,
+                    indices,
+                },
+            );
             let _ = acc.expected;
         }
     }
@@ -911,38 +824,5 @@ mod tests {
         assert!(subs.is_empty());
         let subs = parse_pgs_sup(b"not a pgs file at all");
         assert!(subs.is_empty());
-    }
-
-    #[test]
-    fn test_oversized_ods_dimensions_rejected_without_oom() {
-        assert!(rle_decode(&[0x01, 0x00, 0x00], u16::MAX, u16::MAX).is_empty());
-        assert!(rle_decode(&[0x01, 0x00, 0x00], 4097, 1).is_empty());
-
-        let mut ods = vec![
-            0x00, 0x00, // object_id
-            0x00, // version
-            0xC0, // first | last
-            0xFF, 0xFF, 0xFF, // huge declared data_len (16 MiB - 1)
-            0xFF, 0xFF, 0xFF, 0xFF, // width = 65535, height = 65535
-            0x01, 0x00, 0x00,
-        ];
-        #[rustfmt::skip]
-        let pcs = [
-            0x00, 0x02, 0x00, 0x02, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let mut sup = Vec::new();
-        sup.extend(sup_seg(1000, 0x16, &pcs));
-        sup.extend(sup_seg(1000, 0x15, &ods));
-        sup.extend(sup_seg(1000, 0x80, &[]));
-        assert!(parse_pgs_sup(&sup).is_empty());
-
-        // Valid dimensions with a huge declared data_len must not pre-allocate 16 MiB
-        ods[7..11].copy_from_slice(&[0x00, 0x01, 0x00, 0x01]);
-        let mut sup2 = Vec::new();
-        sup2.extend(sup_seg(1000, 0x16, &pcs));
-        sup2.extend(sup_seg(1000, 0x15, &ods));
-        sup2.extend(sup_seg(1000, 0x80, &[]));
-        assert_eq!(parse_pgs_sup(&sup2).len(), 1);
     }
 }

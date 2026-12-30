@@ -37,7 +37,6 @@ if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
     set(SOURCE_FILES
         src/vr_player_app_vulkan.cpp
         src/vr_player_jni_vulkan.cpp
-        src/astc_transcode.cpp
     )
 else()
     set(SOURCE_FILES
@@ -66,7 +65,7 @@ if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
         add_custom_command(
             OUTPUT ${SPV}
             COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.1 -O -o ${SPV} ${SRC}
-            DEPENDS ${SRC} ${SHADER_SRC_DIR}/video_common.glsl
+            DEPENDS ${SRC}
             COMMENT "glslc: ${SHADER_NAME} -> SPIR-V"
         )
         add_custom_command(
@@ -83,15 +82,15 @@ if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
     # Stage 3: video shaders with a YCbCr texture through AHardwareBuffer
     vrplayer_compile_shader(video.vert kVideoVertSpirv)
     vrplayer_compile_shader(video.frag kVideoFragSpirv)
-    # Direct video composition layer: converts the decoded frame into the layer swapchains
-    vrplayer_compile_shader(video_layer.vert kVideoLayerVertSpirv)
-    vrplayer_compile_shader(video_layer.frag kVideoLayerFragSpirv)
     # Stage 4: UI/controls panel shaders (normal RGBA8888)
     vrplayer_compile_shader(ui.vert kUiVertSpirv)
     vrplayer_compile_shader(ui.frag kUiFragSpirv)
     # Stage 5: stereo/sphere shaders (SBS/OU/360/180) with CAS sharpening
     vrplayer_compile_shader(stereo.vert kStereoVertSpirv)
     vrplayer_compile_shader(stereo.frag kStereoFragSpirv)
+    # Stage 6: MSDF subtitle shaders (T9.3)
+    vrplayer_compile_shader(subtitle.vert kSubtitleVertSpirv)
+    vrplayer_compile_shader(subtitle.frag kSubtitleFragSpirv)
     # Phase 0.4 Section 6: advanced Cubemap and EAC projection shaders
     vrplayer_compile_shader(stereo_cubemap.vert kStereoCubemapVertSpirv)
     vrplayer_compile_shader(stereo_cubemap.frag kStereoCubemapFragSpirv)
@@ -116,37 +115,9 @@ endif()
 # -----------------------------------------------------------------------------
 add_library(vrplayer_native SHARED ${SOURCE_FILES})
 
-target_compile_options(vrplayer_native PRIVATE
-    -ffunction-sections
-    -fdata-sections
-    -fvisibility=hidden
-    $<$<NOT:$<CONFIG:Debug>>:-flto=thin>
-)
-target_link_options(vrplayer_native PRIVATE
-    -Wl,--gc-sections
-    -Wl,--icf=safe
-    $<$<NOT:$<CONFIG:Debug>>:-flto=thin>
-)
-
 if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
     add_dependencies(vrplayer_native vrplayer_shaders)
     target_include_directories(vrplayer_native PRIVATE ${SHADER_GEN_DIR})
-endif()
-
-if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
-    # Vendored ARM astcenc (Apache-2.0), used to transcode environment textures at import.
-    file(GLOB ASTCENC_SOURCES third_party/astcenc/astcenc_*.cpp)
-    add_library(astcenc STATIC ${ASTCENC_SOURCES})
-    target_compile_definitions(astcenc PRIVATE
-        ASTCENC_NEON=1 ASTCENC_SVE=0 ASTCENC_SSE=0 ASTCENC_AVX=0
-        ASTCENC_POPCNT=0 ASTCENC_F16C=0 ASTCENC_DECOMPRESS_ONLY=0)
-    target_compile_options(astcenc PRIVATE
-        -ffunction-sections
-        -fdata-sections
-        -fvisibility=hidden
-        $<$<NOT:$<CONFIG:Debug>>:-flto=thin>
-    )
-    target_link_libraries(vrplayer_native astcenc)
 endif()
 
 # -----------------------------------------------------------------------------
@@ -166,7 +137,6 @@ find_library(gles3-lib GLESv3)
 find_library(vulkan-lib vulkan)
 find_library(mediandk-lib mediandk)
 find_library(nativewindow-lib nativewindow)
-find_library(jnigraphics-lib jnigraphics)
 
 set(OPENXR_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/meta-openxr-sdk)
 if(EXISTS ${OPENXR_SDK_DIR}/Samples/3rdParty AND EXISTS ${OPENXR_SDK_DIR}/Samples/SampleXrFramework)
@@ -186,7 +156,6 @@ if(VRPLAYER_GRAPHICS_API STREQUAL "VULKAN")
         ${android-lib}
         ${vulkan-lib}
         ${nativewindow-lib}
-        ${jnigraphics-lib}
         ${mediandk-lib}
         native_app_glue
         OpenXR::openxr_loader
@@ -203,7 +172,6 @@ else()
         ${vulkan-lib}
         ${mediandk-lib}
         ${nativewindow-lib}
-        ${jnigraphics-lib}
         native_app_glue
         # OpenXR library from prefab
         OpenXR::openxr_loader

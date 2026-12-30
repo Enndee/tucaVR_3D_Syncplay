@@ -1,5 +1,3 @@
-#include "controls_autohide.h"
-
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -175,16 +173,12 @@ inline void UpdateIdleAndAlpha(InputFsmState &state, bool hitScreen, int current
     }
     state.prevIsPlaying = isPlaying;
 
-    vrplayer::ControlsActivity controlsActivity;
-    controlsActivity.hasActiveMedia = state.hasActiveMedia;
-    controlsActivity.isPlaying = isPlaying;
-    controlsActivity.hitScreen = hitScreen;
-    controlsActivity.hoveringControls = (currentHitPanel == 2);
-    controlsActivity.touchHeldOnControls = state.isTouchDown && state.activePanel == 2;
-    controlsActivity.controllerStationary = state.isControllerStationary;
-    controlsActivity.explicitlyDismissed = state.controlsExplicitlyDismissed;
+    bool activeScreenHover = hitScreen && !state.isControllerStationary && !state.controlsExplicitlyDismissed;
+    bool activePanelHover =
+        (currentHitPanel == 2) && !state.controlsExplicitlyDismissed && (!state.isControllerStationary || !isPlaying);
+    bool keepPausedVisible = state.hasActiveMedia && !isPlaying && !state.controlsExplicitlyDismissed;
 
-    if (vrplayer::ControlsInteractionActive(controlsActivity)) {
+    if (state.hasActiveMedia && (activePanelHover || activeScreenHover || keepPausedVisible)) {
         state.controlsIdleTime = 0.0f;
     } else {
         state.controlsIdleTime += dt;
@@ -204,7 +198,7 @@ inline void UpdateIdleAndAlpha(InputFsmState &state, bool hitScreen, int current
     }
 
     float effectiveControlsTimeout =
-        vrplayer::ControlsAutoHideTimeout(controlsActivity, kUiAutoHideSeconds, kUiAutoHideStationarySeconds);
+        (state.isControllerStationary && isPlaying) ? kUiAutoHideStationarySeconds : kUiAutoHideSeconds;
     float effectiveUiTimeout =
         (state.isControllerStationary && isVideoPlaying) ? kUiAutoHideStationarySeconds : kUiAutoHideSeconds;
 
@@ -903,40 +897,6 @@ static void TestUiAutoHidesDuringPlaybackWhenIdle() {
     std::cout << "[PASS] TestUiAutoHidesDuringPlaybackWhenIdle\n";
 }
 
-static void TestHeldTouchOnControlsKeepsControlsVisibleWhenStationary() {
-    InputFsmState state;
-    const float dt = 1.0f / 90.0f;
-    state.hasActiveMedia = true;
-    state.prevIsPlaying = true;
-    state.controlsAlpha = 1.0f;
-    state.controlsIdleTime = 0.0f;
-
-    auto down = ProcessTouchRouting(state, /*currTrigger=*/true, /*currentHitPanel=*/2, /*hitU=*/0.4f, /*hitV=*/0.8f);
-    assert(down.action == 0);
-    assert(state.isTouchDown && state.activePanel == 2);
-
-    // Hold the controller completely still for 3 seconds (past stationary detection + 1 s timeout).
-    for (int i = 0; i < 270; i++) {
-        UpdateStationaryDetection(state, /*isStill=*/true, dt);
-        UpdateIdleAndAlpha(state, /*hitScreen=*/false, /*currentHitPanel=*/0, /*isPlaying=*/true, dt);
-        assert(state.controlsIdleTime == 0.0f);
-        assert(state.controlsAlpha == 1.0f);
-    }
-    assert(state.isControllerStationary);
-
-    // Releasing the trigger lets stationary auto-hide proceed as usual.
-    auto up = ProcessTouchRouting(state, /*currTrigger=*/false, /*currentHitPanel=*/0, /*hitU=*/0.0f, /*hitV=*/0.0f);
-    assert(up.action == 1);
-    assert(!state.isTouchDown && state.activePanel == 0);
-    for (int i = 0; i < 135; i++) {
-        UpdateStationaryDetection(state, /*isStill=*/true, dt);
-        UpdateIdleAndAlpha(state, /*hitScreen=*/false, /*currentHitPanel=*/0, /*isPlaying=*/true, dt);
-    }
-    assert(state.controlsAlpha <= 0.01f);
-
-    std::cout << "[PASS] TestHeldTouchOnControlsKeepsControlsVisibleWhenStationary\n";
-}
-
 int main() {
     std::cout << "--- Executando testes unitarios de Input FSM (C-01) ---\n";
     TestButtonAHoldTriggersOnlyOnce();
@@ -957,7 +917,6 @@ int main() {
     TestUiDoesNotAutoHideInHomeWhenStationary();
     TestUiDoesNotAutoHideWhenMediaPaused();
     TestUiAutoHidesDuringPlaybackWhenIdle();
-    TestHeldTouchOnControlsKeepsControlsVisibleWhenStationary();
     std::cout << "--- Todos os testes de Input FSM passaram com sucesso! ---\n";
     return 0;
 }

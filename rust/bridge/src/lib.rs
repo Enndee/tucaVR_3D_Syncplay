@@ -57,7 +57,6 @@ static CONTROLLER: Lazy<Arc<Mutex<PlaybackController>>> = Lazy::new(|| {
     log::set_max_level(log::LevelFilter::Info);
     // Sem isto, panic em thread de fundo morre silencioso: stderr nao vai pro logcat neste app.
     std::panic::set_hook(Box::new(|info| log::error!("PANIC: {info}")));
-    core::log::set_error_callback(set_last_playback_error);
     Arc::new(Mutex::new(PlaybackController::new()))
 });
 
@@ -79,6 +78,199 @@ static DOWNLOAD_MANAGER: Lazy<Arc<protocols::download::DownloadManager>> =
 // por `spawn_loading`, nunca lido dentro do lock de CONTROLLER (para nao
 // arriscar contencao/deadlock com ele).
 static LOADING_COUNT: AtomicU32 = AtomicU32::new(0);
+static AUTO_REFRESH_RATE: AtomicBool = AtomicBool::new(true);
+
+// Diagnostic only: RESET acknowledgement does not imply audible output or
+// exclusive route ownership. Never include endpoint or credentials in status.
+#[no_mangle]
+pub extern "C" fn encoded_audio_export_status() -> i32 {
+    core::encoded_audio_export::status() as i32
+}
+
+// Debug APK callers only. The private-file reader is the opt-in boundary.
+#[no_mangle]
+pub unsafe extern "C" fn configure_lab_audio(path: *const std::os::raw::c_char, address: *const std::os::raw::c_char, token: *const std::os::raw::c_char, epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char, media_id: *const std::os::raw::c_char, media_generation: i64, stream_index: i32) -> i32 {
+    configure_lab_audio_impl(path, address, token, epoch, session, source, media_id, media_generation, stream_index, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn configure_post_seek_lab_audio(path: *const std::os::raw::c_char, address: *const std::os::raw::c_char, token: *const std::os::raw::c_char, epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char, media_id: *const std::os::raw::c_char, media_generation: i64, stream_index: i32) -> i32 {
+    configure_lab_audio_impl(path, address, token, epoch, session, source, media_id, media_generation, stream_index, true)
+}
+
+unsafe fn configure_lab_audio_impl(path: *const std::os::raw::c_char, address: *const std::os::raw::c_char, token: *const std::os::raw::c_char, epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char, media_id: *const std::os::raw::c_char, media_generation: i64, stream_index: i32, post_seek: bool) -> i32 {
+    if [path, address, token, session, source, media_id].iter().any(|p| p.is_null()) || epoch <= 0 { return 0; }
+    let read = |p| std::ffi::CStr::from_ptr(p).to_str().ok().map(str::to_owned);
+    let (Some(path), Some(address), Some(token), Some(session), Some(source), Some(media_id)) = (read(path), read(address), read(token), read(session), read(source), read(media_id)) else { return 0; };
+    let Ok(address) = address.parse::<std::net::SocketAddr>() else { return 0; };
+    if path.is_empty() || session.is_empty() || source.is_empty() || token.len() != 64 || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return 0; }
+    let source_identity = if media_id.is_empty() && media_generation == 0 && stream_index == -1 {
+        None
+    } else if media_id.len() == 64 && media_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && media_generation > 0 && stream_index >= 0 {
+        Some(media_logic::encoded_audio_transport::SourceIdentity {
+            media_id, media_generation: media_generation as u64, stream_index: stream_index as u32,
+        })
+    } else { return 0; };
+    let options = core::encoded_audio_export::ExportOptions {
+        expected_path: path, address, token, route_epoch: epoch as u64, session, source,
+        source_identity, allow_plaintext_lan: true,
+    };
+    if post_seek { core::encoded_audio_export::configure_post_seek(options); }
+    else { core::encoded_audio_export::configure_next_session(Some(options)); }
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn cancel_lab_audio() {
+    core::encoded_audio_export::cancel_lab_session();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn attach_lab_audio(path: *const std::os::raw::c_char, request: i64) -> i32 {
+    if path.is_null() || request <= 0 { return 0; }
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else { return 0; };
+    let Ok(controller) = CONTROLLER.lock() else { return 0; };
+    controller.attach_lab_after_barrier(path, request as u64) as i32
+}
+
+// Diagnostic snapshot only. The caller must authenticate the binding; a true
+// result can be revoked immediately and is not a physical silence guarantee.
+#[no_mangle]
+pub unsafe extern "C" fn route_mute_callback_confirmed(epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char) -> i32 {
+    if epoch <= 0 || session.is_null() || source.is_null() { return 0; }
+    let (Ok(session), Ok(source)) = (std::ffi::CStr::from_ptr(session).to_str(), std::ffi::CStr::from_ptr(source).to_str()) else { return 0; };
+    audio::route_mute::shared_route_mute().confirmed(epoch as u64, session, source) as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn route_mute_armed(epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char) -> i32 {
+    if epoch <= 0 || session.is_null() || source.is_null() { return 0; }
+    let (Ok(session), Ok(source)) = (std::ffi::CStr::from_ptr(session).to_str(), std::ffi::CStr::from_ptr(source).to_str()) else { return 0; };
+    audio::route_mute::shared_route_mute().armed(epoch as u64, session, source) as i32
+}
+
+/// Release a latched mute only after the caller received the server's
+/// synchronous remote-route teardown acknowledgement. Identity is exact so a
+/// stale cancellation cannot release another route's mute lease.
+#[no_mangle]
+pub unsafe extern "C" fn route_mute_release_after_remote_stop(epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char) -> i32 {
+    if epoch <= 0 || session.is_null() || source.is_null() { return 0; }
+    let (Ok(session), Ok(source)) = (std::ffi::CStr::from_ptr(session).to_str(), std::ffi::CStr::from_ptr(source).to_str()) else { return 0; };
+    audio::route_mute::shared_route_mute().release_after_remote_stop(epoch as u64, session, source) as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn arm_live_route_mute(path: *const std::os::raw::c_char, request: i64, epoch: i64, session: *const std::os::raw::c_char, source: *const std::os::raw::c_char) -> i32 {
+    if path.is_null() || session.is_null() || source.is_null() || request <= 0 || epoch <= 0 { return 0; }
+    let (Ok(path), Ok(session), Ok(source)) = (std::ffi::CStr::from_ptr(path).to_str(), std::ffi::CStr::from_ptr(session).to_str(), std::ffi::CStr::from_ptr(source).to_str()) else { return 0; };
+    let Ok(controller) = CONTROLLER.lock() else { return 0; };
+    controller.arm_live_route_mute(path, request as u64, epoch as u64, session, source) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn set_auto_refresh_rate(enabled: u32) {
+    AUTO_REFRESH_RATE.store(enabled != 0, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn select_display_refresh_rate(rates: *const f32, count: u32, preferred: f32) -> f32 {
+    if rates.is_null() || count == 0 || count > 1024 { return 0.0; }
+    let rates = unsafe { std::slice::from_raw_parts(rates, count as usize) };
+    let auto = AUTO_REFRESH_RATE.load(Ordering::Relaxed);
+    // Never stall the render thread behind an open/seek operation.
+    let fps = match CONTROLLER.try_lock() { Ok(c) => c.movie_fps(), Err(_) => return -1.0 };
+    media_logic::refresh_rate::select(rates, fps, auto, preferred).unwrap_or(0.0)
+}
+static OPEN_REQUESTS: Lazy<Mutex<media_logic::open_request::OpenRequests>> =
+    Lazy::new(|| Mutex::new(media_logic::open_request::OpenRequests::default()));
+
+fn next_open_request() -> i64 {
+    OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).begin()
+}
+
+fn current_open_request(id: i64) -> bool {
+    OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_current(id)
+}
+
+// Caller holds CONTROLLER. Serialize the final start with new requests: a
+// superseded open is torn down while still paused and cannot publish success.
+fn commit_open(controller: &mut PlaybackController, request: i64, playing: bool) -> bool {
+    let mut requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !requests.is_current(request) {
+        drop(requests);
+        controller.stop();
+        return false;
+    }
+    if playing && requests.may_play() { controller.play(); }
+    requests.complete(request, true);
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn pause_preloaded(id: i64) {
+    let mut requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !requests.pause(id) { return; }
+    drop(requests);
+    std::thread::spawn(move || {
+        if let Ok(mut controller) = CONTROLLER.lock() {
+            let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // A delayed duplicate pause must not invalidate a post-seek mute
+            // prepared while this very same session was already paused.
+            if requests.is_paused(id) {
+                controller.cancel_preloaded_start(id);
+                if controller.is_playing() { controller.pause(); }
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn authorize_preloaded(id: i64) {
+    let authorized = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).authorize(id);
+    if !authorized { return; }
+    if let Ok(controller) = CONTROLLER.try_lock() {
+        controller.authorize_preloaded_start(id);
+    }
+}
+
+/// Install a future frame-release time on the exact completed, still-paused
+/// preload. `target_position_sec` is the server-selected media anchor.
+#[no_mangle]
+pub extern "C" fn schedule_preloaded_playback(
+    id: i64, deadline_monotonic_ns: i64, target_position_sec: f64,
+) -> i32 {
+    if id <= 0 { return -1; }
+    let Ok(controller) = CONTROLLER.try_lock() else { return -3; };
+    let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !requests.is_current(id) || requests.status(id) != 1 || !requests.is_paused(id) {
+        return -2;
+    }
+    controller.schedule_preloaded_start(id, deadline_monotonic_ns, target_position_sec)
+}
+
+/// 0 not armed/cancelled, 1 installed, 2 server-authorized, 3 released,
+/// -1 failed, -2 stale request, -3 controller busy.
+#[no_mangle]
+pub extern "C" fn preloaded_playback_start_status(id: i64) -> i32 {
+    if id <= 0 { return -2; }
+    let Ok(controller) = CONTROLLER.try_lock() else { return -3; };
+    let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !requests.is_current(id) || requests.status(id) != 1 {
+        return -2;
+    }
+    controller.preloaded_start_status(id)
+}
+
+fn guarded_toggle(controller: &mut PlaybackController) {
+    let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if controller.is_playing() || requests.may_play() { controller.toggle_play_pause(); }
+}
+
+fn guarded_focus_gained(controller: &mut PlaybackController) {
+    let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if requests.may_play() { controller.on_focus_gained(); }
+}
 
 /// Roda `f` numa thread separada com o contador de loading incrementado
 /// durante a execucao — usado em todo ponto que faz stop()+load()/seek()
@@ -207,11 +399,6 @@ pub extern "C" fn get_audio_thread_tid() -> i32 {
 static SCREEN_MODE: AtomicU32 = AtomicU32::new(0);
 const SCREEN_MODE_COUNT: u32 = 17;
 static SWAP_EYES: AtomicBool = AtomicBool::new(false);
-static MONO_VIEW: AtomicBool = AtomicBool::new(false);
-static INITIAL_ORIENTATION_PENDING: AtomicBool = AtomicBool::new(false);
-static INITIAL_ORIENTATION_YAW: AtomicU32 = AtomicU32::new(0);
-static INITIAL_ORIENTATION_PITCH: AtomicU32 = AtomicU32::new(0);
-static INITIAL_ORIENTATION_ROLL: AtomicU32 = AtomicU32::new(0);
 
 // Bug reportado em validacao real de headset: o painel "Adicionar servidor"
 // (e qualquer outro com EditText) ficava transparente durante a digitacao,
@@ -451,17 +638,6 @@ pub extern "C" fn set_device_total_memory_bytes(bytes: u64) {
     core::playback::DEVICE_TOTAL_MEMORY_BYTES.store(bytes, Ordering::Relaxed);
 }
 
-/// The device's video decoders, one `mime<TAB>name<TAB>hardware(0|1)` line each in
-/// MediaCodecList order, reported once by Kotlin (`VRActivity.onCreate`) so a hardware decoder
-/// that refuses to configure or start falls back to the next one. Until it arrives, decoders are
-/// created by MIME type.
-#[no_mangle]
-pub extern "C" fn set_video_decoders(list: *const std::os::raw::c_char) {
-    if let Some(list) = unsafe { cstr_to_string(list) } {
-        core::decoder::set_video_decoders(&list);
-    }
-}
-
 // Upscaling de vídeo (Vulkan-only, MQSR, SGSR1):
 // 0=OFF, 1=QUALITY, 2=PERFORMANCE, 3=AUTO
 static UPSCALING_MODE: AtomicU32 = AtomicU32::new(0);
@@ -517,20 +693,6 @@ pub extern "C" fn evaluate_upscaling_ffi(
 static QUALITY_CONTROLLER: Lazy<Mutex<media_logic::quality::QualityController>> =
     Lazy::new(|| Mutex::new(media_logic::quality::QualityController::new()));
 
-/// Lets the governor pick a display refresh rate that is a whole multiple of the video's
-/// frame rate; 0.0 means unknown.
-fn set_quality_content_fps(fps: f32) {
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.set_content_fps(fps);
-    }
-}
-
-fn reset_quality_for_new_video() {
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.reset_for_new_content();
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn quality_controller_set_enabled(enabled: u32) {
     if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
@@ -569,24 +731,6 @@ pub extern "C" fn quality_controller_get_reason() -> u32 {
         qc.last_reason() as u32
     } else {
         0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn set_supported_refresh_rates(rates: *const f32, count: u32) {
-    if rates.is_null() || count == 0 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(rates, count as usize) };
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.set_supported_refresh_rates(slice.to_vec());
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn set_match_content_frame_rate(enabled: u32) {
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.set_match_content_frame_rate(enabled != 0);
     }
 }
 
@@ -687,6 +831,15 @@ pub extern "C" fn set_3d_mode(mode: u32) {
     }
 }
 
+/// Filename only, not a URL; -1 means no recognized format.
+#[no_mangle]
+pub extern "C" fn detect_filename_screen_mode(name: *const std::os::raw::c_char) -> i32 {
+    if name.is_null() { return -1; }
+    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else { return -1; };
+    media_logic::format3d::detect_from_filename(name)
+        .map(|format| format.to_screen_mode_index() as i32).unwrap_or(-1)
+}
+
 static SCREEN_MODE_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Seta um override explicito para o modo 3D do proximo video (ou u32::MAX / valor negativo
@@ -710,18 +863,6 @@ fn apply_screen_mode_after_load(controller: &core::playback::PlaybackController)
         controller.detected_screen_mode()
     };
     set_3d_mode(final_mode);
-
-    if let Some(pose) = controller.initial_pose() {
-        INITIAL_ORIENTATION_YAW.store(pose.yaw.to_bits(), Ordering::Relaxed);
-        INITIAL_ORIENTATION_PITCH.store(pose.pitch.to_bits(), Ordering::Relaxed);
-        INITIAL_ORIENTATION_ROLL.store(pose.roll.to_bits(), Ordering::Relaxed);
-        INITIAL_ORIENTATION_PENDING.store(true, Ordering::Release);
-    } else {
-        INITIAL_ORIENTATION_YAW.store(0, Ordering::Relaxed);
-        INITIAL_ORIENTATION_PITCH.store(0, Ordering::Relaxed);
-        INITIAL_ORIENTATION_ROLL.store(0, Ordering::Relaxed);
-        INITIAL_ORIENTATION_PENDING.store(true, Ordering::Release);
-    }
 }
 
 /// T9 (historico): ao carregar um arquivo novo, o modo 3D da reproducao
@@ -738,40 +879,6 @@ fn apply_screen_mode_after_load(controller: &core::playback::PlaybackController)
 #[no_mangle]
 pub extern "C" fn reset_3d_mode() {
     SCREEN_MODE.store(0, Ordering::Relaxed);
-    INITIAL_ORIENTATION_YAW.store(0, Ordering::Relaxed);
-    INITIAL_ORIENTATION_PITCH.store(0, Ordering::Relaxed);
-    INITIAL_ORIENTATION_ROLL.store(0, Ordering::Relaxed);
-    INITIAL_ORIENTATION_PENDING.store(true, Ordering::Release);
-}
-
-/// Consome a orientação inicial da câmera/cena (yaw, pitch, roll em radianos)
-/// especificada nos metadados do container de vídeo (ex: MP4 prhd / AVSphericalMapping).
-///
-/// Retorna 1 se uma nova orientação estiver disponível e preenche os ponteiros não-nulos;
-/// retorna 0 se nenhuma orientação inicial pendente existir.
-#[no_mangle]
-pub extern "C" fn consume_initial_orientation(
-    yaw: *mut f32,
-    pitch: *mut f32,
-    roll: *mut f32,
-) -> u32 {
-    if INITIAL_ORIENTATION_PENDING.swap(false, Ordering::AcqRel) {
-        if !yaw.is_null() {
-            let bits = INITIAL_ORIENTATION_YAW.load(Ordering::Relaxed);
-            unsafe { *yaw = f32::from_bits(bits) };
-        }
-        if !pitch.is_null() {
-            let bits = INITIAL_ORIENTATION_PITCH.load(Ordering::Relaxed);
-            unsafe { *pitch = f32::from_bits(bits) };
-        }
-        if !roll.is_null() {
-            let bits = INITIAL_ORIENTATION_ROLL.load(Ordering::Relaxed);
-            unsafe { *roll = f32::from_bits(bits) };
-        }
-        1
-    } else {
-        0
-    }
 }
 
 /// T1.5: "swap eyes" — inverte qual metade do frame SBS/OU vai pro olho
@@ -796,18 +903,6 @@ pub extern "C" fn get_swap_eyes() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn toggle_mono_view() -> u32 {
-    let next = !MONO_VIEW.load(Ordering::Relaxed);
-    MONO_VIEW.store(next, Ordering::Relaxed);
-    next as u32
-}
-
-#[no_mangle]
-pub extern "C" fn get_mono_view() -> u32 {
-    MONO_VIEW.load(Ordering::Relaxed) as u32
-}
-
-#[no_mangle]
 pub extern "C" fn get_current_video_frame() -> *mut c_void {
     // try_lock (nao lock!): chamada incondicional a cada frame pelo render
     // loop (C++, GLES e Vulkan). `load()`/`load_at()` (playback.rs) segura
@@ -827,25 +922,6 @@ pub extern "C" fn get_current_video_frame() -> *mut c_void {
     }
 }
 
-/// `get_current_video_frame` plus the frame's visible area, written to `crop` packed as
-/// `left << 48 | top << 32 | right << 16 | bottom` (right/bottom exclusive, see
-/// media_logic::crop::pack_crop). `0` means "sample the whole buffer". `crop` is left as is when
-/// no frame is returned.
-#[no_mangle]
-pub extern "C" fn get_current_video_frame_with_crop(crop: *mut u64) -> *mut c_void {
-    // try_lock for the same reason as get_current_video_frame.
-    let Ok(controller) = CONTROLLER.try_lock() else {
-        return std::ptr::null_mut();
-    };
-    let (frame, packed) = controller.get_current_frame_with_crop();
-    if !frame.is_null() && !crop.is_null() {
-        unsafe {
-            *crop = packed;
-        }
-    }
-    frame
-}
-
 // Cache do ultimo valor lido de cada contador de instrumentacao — usado
 // quando CONTROLLER.try_lock() falha por contencao (load()/seek() em
 // andamento). Achado desta sessao (docs/NETWORK-IO-PERFORMANCE.md): as
@@ -859,25 +935,6 @@ static LAST_FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAMES_OUTPUT: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAMES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static LAST_NETWORK_BYTES: AtomicU64 = AtomicU64::new(0);
-static LAST_VIDEO_QUEUE_DEPTH: AtomicU32 = AtomicU32::new(0);
-// (1 << 32) | 1: square pixels until a video reports its SAR.
-static LAST_VIDEO_SAR: AtomicU64 = AtomicU64::new((1 << 32) | 1);
-static LAST_VIDEO_HDR: AtomicU32 = AtomicU32::new(0);
-static LAST_VIDEO_PRESENTATION_PENDING: AtomicU32 = AtomicU32::new(0);
-static LAST_NETWORK_LAST_BLOCK_FETCH_MS: media_logic::session::AtomicF32 =
-    media_logic::session::AtomicF32::new(0.0);
-static LAST_NETWORK_LAST_BLOCK_MIBS: media_logic::session::AtomicF32 =
-    media_logic::session::AtomicF32::new(0.0);
-static LAST_NETWORK_BLOCKS_FETCHED: AtomicU64 = AtomicU64::new(0);
-static LAST_NETWORK_BLOCKS_DISCARDED: AtomicU64 = AtomicU64::new(0);
-static LAST_NETWORK_FETCH_FAILURES: AtomicU64 = AtomicU64::new(0);
-static LAST_AUDIO_QUEUE_DEPTH: AtomicU32 = AtomicU32::new(0);
-static LAST_DECODE_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
-static LAST_DEMUX_CORRUPT_PACKET_COUNT: AtomicU64 = AtomicU64::new(0);
-static LAST_AUDIO_UNDERRUN_COUNT: AtomicU64 = AtomicU64::new(0);
-static LAST_SEEK_LATENCY_MS: AtomicU32 = AtomicU32::new(0);
-static LAST_AV_DRIFT_MS: media_logic::session::AtomicF32 =
-    media_logic::session::AtomicF32::new(0.0);
 
 /// Debug (docs/DEBUGGING.md): total de frames REALMENTE decodificados pela
 /// thread de decode, independente de quantas vezes o C++ chama
@@ -891,9 +948,14 @@ static LAST_AV_DRIFT_MS: media_logic::session::AtomicF32 =
 /// ultimo valor conhecido (ver LAST_FRAMES_DECODED acima), nao 0.
 #[no_mangle]
 pub extern "C" fn get_video_frames_decoded_count() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_FRAMES_DECODED, |controller| {
-        controller.get_frames_decoded_count()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => {
+            let v = controller.get_frames_decoded_count();
+            LAST_FRAMES_DECODED.store(v, Ordering::Relaxed);
+            v
+        }
+        Err(_) => LAST_FRAMES_DECODED.load(Ordering::Relaxed),
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): total de buffers de saida que o MediaCodec
@@ -905,51 +967,51 @@ pub extern "C" fn get_video_frames_decoded_count() -> u64 {
 /// filtrado pelo mesmo descarte por atraso — este contador nao e.
 #[no_mangle]
 pub extern "C" fn get_video_frames_output_count() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_FRAMES_OUTPUT, |controller| {
-        controller.get_frames_output_count()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => {
+            let v = controller.get_frames_output_count();
+            LAST_FRAMES_OUTPUT.store(v, Ordering::Relaxed);
+            v
+        }
+        Err(_) => LAST_FRAMES_OUTPUT.load(Ordering::Relaxed),
+    }
 }
 
-/// Debug (docs/DEBUGGING.md): frames produced by MediaCodec that were
-/// dropped at presentation time due to arriving late (late_skip_sec threshold).
+/// Debug (docs/DEBUGGING.md): frames que o MediaCodec produziu mas foram
+/// descartados por chegarem atrasados (LATE_FRAME_RENDER_SKIP_SEC).
 #[no_mangle]
 pub extern "C" fn get_video_frames_dropped_count() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_FRAMES_DROPPED, |controller| {
-        controller.get_frames_dropped_count()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => {
+            let v = controller.get_frames_dropped_count();
+            LAST_FRAMES_DROPPED.store(v, Ordering::Relaxed);
+            v
+        }
+        Err(_) => LAST_FRAMES_DROPPED.load(Ordering::Relaxed),
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): quantos pacotes de video estao bufferizados
-/// entre a thread de demux e a de decode agora. Usa try_sample_cached para
-/// reter o ultimo valor durante contencao (ex.: load/seek).
+/// entre a thread de demux e a de decode agora — sem cache-on-contencao
+/// porque um valor "errado por um frame" aqui nao produz nenhum artefato
+/// tipo wraparound (nao e usado pra calcular delta), so um numero levemente
+/// atrasado.
 #[no_mangle]
 pub extern "C" fn get_video_queue_depth() -> u32 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_VIDEO_QUEUE_DEPTH, |controller| {
-        controller.get_video_queue_depth()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_video_queue_depth(),
+        Err(_) => 0,
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): frames que o MediaCodec ja decodificou mas a
 /// video_thread ainda nao liberou/mostrou — ver PlaybackController::get_video_presentation_pending.
-/// Usa try_sample_cached para reter o ultimo valor durante contencao.
 #[no_mangle]
 pub extern "C" fn get_video_presentation_pending() -> u32 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_VIDEO_PRESENTATION_PENDING,
-        |controller| controller.get_video_presentation_pending(),
-    )
-}
-
-/// Sample aspect ratio of the current video packed as `numerator << 32 | denominator`
-/// (see media_logic::sar::pack_sar). Square pixels (1:1) when unknown. Retains the last
-/// value under lock contention (try_sample_cached) so the render loop never sees a bogus SAR.
-#[no_mangle]
-pub extern "C" fn get_video_sample_aspect_ratio() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_VIDEO_SAR, |controller| {
-        let (num, den) = controller.video_sar();
-        media_logic::sar::pack_sar(num, den)
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_video_presentation_pending(),
+        Err(_) => 0,
+    }
 }
 
 /// T-HDR: 0 = SDR (inclui antes do primeiro load), 1 = PQ, 2 = HLG (ver
@@ -957,75 +1019,65 @@ pub extern "C" fn get_video_sample_aspect_ratio() -> u64 {
 /// HDR. O C++ repassa o codigo ao shader pra escolher o tonemap certo.
 #[no_mangle]
 pub extern "C" fn get_video_is_hdr() -> u32 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_VIDEO_HDR, |controller| {
-        controller.hdr_transfer().shader_code()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.hdr_transfer().shader_code(),
+        Err(_) => 0,
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): bytes recebidos da rede pelo PrefetchReader da
 /// fonte atual, soma cumulativa (0 para arquivo local/`http://` puro). O C++
-/// amostra isto ao longo do tempo e calcula MiB/s, mesmo padrao de decFps.
+/// amostra isto ao longo do tempo e calcula MB/s, mesmo padrao de decFps.
 #[no_mangle]
 pub extern "C" fn get_network_bytes_read() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_NETWORK_BYTES, |controller| {
-        controller.get_network_bytes_read()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => {
+            let v = controller.get_network_bytes_read();
+            LAST_NETWORK_BYTES.store(v, Ordering::Relaxed);
+            v
+        }
+        Err(_) => LAST_NETWORK_BYTES.load(Ordering::Relaxed),
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): duracao do ULTIMO fetch de bloco completo do
 /// PrefetchReader, em ms — diferencia throughput estavel de media baixa por
-/// stalls pontuais. Usa try_sample_cached para reter o ultimo valor sob contencao.
+/// stalls pontuais. Sem cache-on-contencao: um valor levemente atrasado nao
+/// produz artefato (nao e usado em calculo de delta).
 #[no_mangle]
 pub extern "C" fn get_network_last_block_fetch_ms() -> f32 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_NETWORK_LAST_BLOCK_FETCH_MS,
-        |controller| controller.get_network_last_block_fetch_ms(),
-    )
-}
-
-/// Debug (docs/DEBUGGING.md): link throughput of the last block fetched by the
-/// PrefetchReader, in MiB/s. Usa try_sample_cached para reter o ultimo valor sob contencao.
-#[no_mangle]
-pub extern "C" fn get_network_last_block_mibs() -> f32 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_NETWORK_LAST_BLOCK_MIBS,
-        |controller| controller.get_network_last_block_mibs(),
-    )
-}
-
-/// Debug (docs/DEBUGGING.md): blocos buscados pelo PrefetchReader.
-/// Usa try_sample_cached para reter o valor cumulativo sob contencao,
-/// evitando queda para 0 e falsos resets no sinal de frescor (FreshnessTracker).
-#[no_mangle]
-pub extern "C" fn get_network_blocks_fetched() -> u64 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_NETWORK_BLOCKS_FETCHED,
-        |controller| controller.get_network_blocks_fetched(),
-    )
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_network_last_block_fetch_ms(),
+        Err(_) => 0.0,
+    }
 }
 
 /// Debug (docs/DEBUGGING.md): blocos buscados e descartados por seek do
 /// PrefetchReader — ver PlaybackController::get_network_blocks_discarded.
 #[no_mangle]
-pub extern "C" fn get_network_blocks_discarded() -> u64 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_NETWORK_BLOCKS_DISCARDED,
-        |controller| controller.get_network_blocks_discarded(),
-    )
+pub extern "C" fn get_network_blocks_fetched() -> u64 {
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_network_blocks_fetched(),
+        Err(_) => 0,
+    }
 }
 
-/// F4: falhas de fetch de rede — mantem valor sob contencao.
+#[no_mangle]
+pub extern "C" fn get_network_blocks_discarded() -> u64 {
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_network_blocks_discarded(),
+        Err(_) => 0,
+    }
+}
+
+/// F4: falhas de fetch de rede — antes so
+/// visiveis no logcat.
 #[no_mangle]
 pub extern "C" fn get_network_fetch_failures() -> u64 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_NETWORK_FETCH_FAILURES,
-        |controller| controller.get_network_fetch_failures(),
-    )
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_network_fetch_failures(),
+        Err(_) => 0,
+    }
 }
 
 /// F4: blocos especulativos consecutivos desde o ultimo seek nao-sequencial.
@@ -1047,12 +1099,13 @@ pub extern "C" fn get_network_throttled() -> u32 {
 }
 
 /// F4: profundidade da fila de audio entre demux e decode — espelho de
-/// get_video_queue_depth() acima.
+/// get_video_queue_depth() acima, antes invisivel de fora.
 #[no_mangle]
 pub extern "C" fn get_audio_queue_depth() -> u32 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_AUDIO_QUEUE_DEPTH, |controller| {
-        controller.get_audio_queue_depth()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_audio_queue_depth(),
+        Err(_) => 0,
+    }
 }
 
 /// "Buffer estilo YouTube": segundos de video ja bufferizados a frente do
@@ -1072,27 +1125,28 @@ pub extern "C" fn get_buffered_ahead_sec() -> f32 {
 /// F4: contador de erros de decode de video (ver HwDecoder::decode_packet), por sessao.
 #[no_mangle]
 pub extern "C" fn get_decode_error_count() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_DECODE_ERROR_COUNT, |controller| {
-        controller.get_decode_error_count()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_decode_error_count(),
+        Err(_) => 0,
+    }
 }
 
 /// F4: contador de pacotes corrompidos descartados pelo demuxer, por sessao.
 #[no_mangle]
 pub extern "C" fn get_demux_corrupt_packet_count() -> u64 {
-    media_logic::session::try_sample_cached(
-        &CONTROLLER,
-        &LAST_DEMUX_CORRUPT_PACKET_COUNT,
-        |controller| controller.get_demux_corrupt_packet_count(),
-    )
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_demux_corrupt_packet_count(),
+        Err(_) => 0,
+    }
 }
 
 /// F4: contador cumulativo de underruns de audio (canal vazio quando o Oboe pediu amostras).
 #[no_mangle]
 pub extern "C" fn get_audio_underrun_count() -> u64 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_AUDIO_UNDERRUN_COUNT, |controller| {
-        controller.get_audio_underrun_count()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_audio_underrun_count(),
+        Err(_) => 0,
+    }
 }
 
 /// F4: fases do load_at() — antes so no logcat, agora consultaveis. 0 antes do primeiro load.
@@ -1123,24 +1177,25 @@ pub extern "C" fn get_load_phase_audio_ready_ms() -> u32 {
 // Debug (docs/DEBUGGING.md): duracao do ultimo seek concluido, em ms.
 #[no_mangle]
 pub extern "C" fn get_last_seek_latency_ms() -> u32 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_SEEK_LATENCY_MS, |controller| {
-        controller.get_last_seek_latency_ms()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_last_seek_latency_ms(),
+        Err(_) => 0,
+    }
 }
 
-/// Debug (docs/DEBUGGING.md): smoothed A/V drift (master_clock - video_pts), an EMA with
-/// α = 0.1 over released video frames, in ms.
+/// Debug (docs/DEBUGGING.md): desvio A/V instantaneo (master_clock - video_pts), em ms.
 #[no_mangle]
 pub extern "C" fn get_last_av_drift_ms() -> f32 {
-    media_logic::session::try_sample_cached(&CONTROLLER, &LAST_AV_DRIFT_MS, |controller| {
-        controller.get_last_av_drift_ms()
-    })
+    match CONTROLLER.try_lock() {
+        Ok(controller) => controller.get_last_av_drift_ms(),
+        Err(_) => 0.0,
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn toggle_play_pause() {
     if let Ok(mut controller) = CONTROLLER.try_lock() {
-        controller.toggle_play_pause();
+        guarded_toggle(&mut controller);
         emit_playback_feedback(if controller.is_playing() {
             FEEDBACK_PLAY
         } else {
@@ -1149,7 +1204,7 @@ pub extern "C" fn toggle_play_pause() {
     } else {
         std::thread::spawn(|| {
             if let Ok(mut controller) = CONTROLLER.lock() {
-                controller.toggle_play_pause();
+                guarded_toggle(&mut controller);
                 emit_playback_feedback(if controller.is_playing() {
                     FEEDBACK_PLAY
                 } else {
@@ -1158,6 +1213,233 @@ pub extern "C" fn toggle_play_pause() {
             }
         });
     }
+}
+
+/// Non-blocking, source-bound desired-state operation for the experimental sync client.
+/// Return 0 on contention/loading, 1 if applied, 2 if a seek was submitted,
+/// and -1 for a different/no source or invalid arguments.
+static SYNC_CALIBRATION: Lazy<Mutex<media_logic::thumbstick_calibration::ThumbstickCalibration>> =
+    Lazy::new(|| Mutex::new(media_logic::thumbstick_calibration::ThumbstickCalibration::new(-30)));
+static SYNC_CALIBRATION_APPLIED: AtomicI64 = AtomicI64::new(-30);
+
+#[no_mangle]
+pub extern "C" fn sync_diagnostics_start(path: *const std::os::raw::c_char) -> i32 {
+    if path.is_null() { return -1; }
+    if let Ok(path) = unsafe { std::ffi::CStr::from_ptr(path) }.to_str() {
+        return if media_logic::sync_diagnostics::start(std::path::PathBuf::from(path)).is_ok() { 0 } else { -1 };
+    }
+    -1
+}
+
+// Numeric-only; no source, token, exception or other caller-provided text.
+#[no_mangle]
+pub extern "C" fn sync_diagnostics_path(code: i32, value: i32) {
+    media_logic::sync_diagnostics::record(media_logic::sync_diagnostics::Event::Path { code, value });
+}
+
+/// UI calls are infrequent; lock so button presses cannot be lost to contention.
+#[no_mangle]
+pub extern "C" fn sync_calibration_step(direction: i32) -> i32 {
+    let mut calibration = SYNC_CALIBRATION.lock().unwrap_or_else(|e| e.into_inner());
+    let ms = calibration.step(direction);
+    audio::route_mute::shared_route_mute().set_local_delay_ms(ms);
+    ms
+}
+
+#[no_mangle]
+pub extern "C" fn sync_calibration_set(offset_ms: i32) -> i32 {
+    let mut calibration = SYNC_CALIBRATION.lock().unwrap_or_else(|e| e.into_inner());
+    let ms = calibration.set_offset_ms(offset_ms);
+    audio::route_mute::shared_route_mute().set_local_delay_ms(ms);
+    ms
+}
+
+/// Optional sample zeroing during live AVR playback (default false = manual volume).
+#[no_mangle]
+pub extern "C" fn set_local_mute_during_avr(enabled: i32) {
+    audio::route_mute::shared_route_mute().set_mute_samples(enabled != 0);
+}
+
+/// 0 = normal, 1 = active auto-calib (6->1 kHz down-chirp), 2 = passive auto-calib (silence).
+#[no_mangle]
+pub extern "C" fn set_auto_calib_mode(mode: i32) {
+    audio::route_mute::shared_route_mute().set_auto_calib_mode(mode);
+}
+
+/// Called by the Vulkan XR thread. Returns current offset in milliseconds.
+#[no_mangle]
+pub extern "C" fn sync_calibration_thumbstick(enabled: i32, axis: f32) -> i32 {
+    match SYNC_CALIBRATION.try_lock() {
+        Ok(mut calibration) => {
+            let ms = calibration.update(enabled != 0, axis);
+            audio::route_mute::shared_route_mute().set_local_delay_ms(ms);
+            ms
+        }
+        Err(_) => SYNC_CALIBRATION_APPLIED.load(Ordering::Relaxed) as i32,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sync_barrier_seek(path: *const std::os::raw::c_char, position: f64, id: i64) -> i32 {
+    // 1 accepted; 0 temporarily busy/loading; -1 terminal for this request.
+    if path.is_null() || !position.is_finite() || !(0.0..1.0e9).contains(&position) || id <= 0 { return -1; }
+    let Ok(path) = (unsafe { std::ffi::CStr::from_ptr(path) }).to_str() else { return -1; };
+    if LOADING_COUNT.load(Ordering::Relaxed) != 0 { return 0; }
+    let Ok(mut controller) = CONTROLLER.try_lock() else { return 0; };
+    if !controller.is_current_source(path) { return -1; }
+    if controller.is_playing() { controller.pause(); }
+    if controller.submit_barrier_seek(position, id as u64) { 1 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn sync_barrier_landing(path: *const std::os::raw::c_char, id: i64) -> f64 {
+    if path.is_null() || id <= 0 { return -1.0; }
+    let Ok(path) = (unsafe { std::ffi::CStr::from_ptr(path) }).to_str() else { return -1.0; };
+    let Ok(controller) = CONTROLLER.try_lock() else { return -1.0; };
+    if !controller.is_current_source(path) { return -1.0; }
+    controller.barrier_landing(id as u64).unwrap_or(-1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn sync_barrier_landing_status(path: *const std::os::raw::c_char, id: i64) -> i32 {
+    if path.is_null() || id <= 0 { return -1; }
+    let Ok(path) = (unsafe { std::ffi::CStr::from_ptr(path) }).to_str() else { return -1; };
+    let Ok(controller) = CONTROLLER.try_lock() else { return -1; };
+    if !controller.is_current_source(path) { return -1; }
+    controller.barrier_landing_status(id as u64) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn sync_apply_state(
+    path: *const std::os::raw::c_char,
+    position: f64,
+    playing: i32,
+    allow_seek: i32,
+) -> i32 {
+    sync_apply_state_impl(path, position, playing, allow_seek, None)
+}
+
+#[no_mangle]
+pub extern "C" fn sync_apply_preloaded_state(
+    path: *const std::os::raw::c_char, position: f64, playing: i32,
+    allow_seek: i32, request: i64,
+) -> i32 {
+    sync_apply_state_impl(path, position, playing, allow_seek, Some(request))
+}
+
+static STREAM_SYNC_NUDGING: AtomicBool = AtomicBool::new(false);
+
+fn sync_apply_state_impl(
+    path: *const std::os::raw::c_char, position: f64, playing: i32,
+    allow_seek: i32, request: Option<i64>,
+) -> i32 {
+    if path.is_null() || !position.is_finite() || !(0.0..1.0e9).contains(&position) {
+        sync_diagnostics_path(201, 0);
+        return -1;
+    }
+    let Ok(path) = (unsafe { std::ffi::CStr::from_ptr(path) }).to_str() else {
+        sync_diagnostics_path(202, 0);
+        return -1;
+    };
+    if LOADING_COUNT.load(Ordering::Relaxed) != 0 {
+        sync_diagnostics_path(203, 0);
+        return 0;
+    }
+    let Ok(mut controller) = CONTROLLER.try_lock() else {
+        sync_diagnostics_path(204, 0);
+        return 0;
+    };
+    // Hold the request lock through pause/play/seek: replacement cannot be
+    // published between checking the generation and applying its state.
+    let requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = request {
+        if requests.status(id) != 1 { return -1; }
+    }
+    if !controller.is_current_source(path) {
+        sync_diagnostics_path(205, 0);
+        return -1;
+    }
+    sync_diagnostics_path(206, 1);
+    let Ok(calibration) = SYNC_CALIBRATION.try_lock() else { sync_diagnostics_path(207, 0); return 0; };
+    let offset = calibration.offset_ms();
+    // Per-headset audio delay is now applied directly in the local audio output path
+    // (works live during Denon 5.1 playback with zero seek or AC-3 stream discontinuity).
+    // Do not double-apply it as a seek target here.
+    audio::route_mute::shared_route_mute().set_local_delay_ms(offset);
+    let pending = false;
+    let (current, duration) = controller.get_progress();
+    let media_logic::external_sync::SyncDecision::Apply {
+        playing: desired,
+        seek,
+    } = media_logic::external_sync::decide_with_seek_mode(
+        current,
+        duration,
+        position,
+        playing != 0,
+        allow_seek,
+        pending,
+    )
+    else {
+        media_logic::sync_diagnostics::record(media_logic::sync_diagnostics::Event::Wait { target: position, current, duration, playing: playing != 0, allow_seek: allow_seek != 0, offset });
+        log::info!("SharedSync wait current={current:.3} duration={duration:.3} target={position:.3} playing={} allow_seek={} offset_ms={offset}", playing != 0, allow_seek != 0);
+        return 0;
+    };
+    // Local master clock is not a display-presentation timestamp. Do not log the
+    // source URL: shared media can contain private identifiers or credentials.
+    media_logic::sync_diagnostics::record(media_logic::sync_diagnostics::Event::Decision { target: position, current, duration, playing: desired, allow_seek: allow_seek != 0, seek, offset, pending });
+    log::info!("SharedSync decision current={current:.3} duration={duration:.3} target={position:.3} error={:.3} playing={desired} allow_seek={} seek={seek} offset_ms={offset} calibration_pending={pending}", position - current, allow_seek != 0);
+    if controller.is_playing() != desired {
+        if desired {
+            if !requests.may_play() { return 0; }
+            controller.play();
+        } else {
+            controller.pause();
+        }
+    }
+    if seek {
+        if STREAM_SYNC_NUDGING.swap(false, Ordering::Relaxed) {
+            controller.set_speed(1.0);
+        }
+        let submitted = controller.try_sync_seek(position);
+        media_logic::sync_diagnostics::record(media_logic::sync_diagnostics::Event::Submission { target: position, current, submitted });
+        if !submitted {
+            log::info!("SharedSync seek_not_submitted target={position:.3}");
+            return 0;
+        }
+        log::info!("SharedSync seek_submitted target={position:.3} master_before={current:.3} direction={}", media_logic::external_sync::seek_direction(current, position));
+        SYNC_CALIBRATION_APPLIED.store(i64::from(offset), Ordering::Relaxed);
+        return 2;
+    }
+    // Smooth post-seek micro-drift catch-up in HTTP Streaming mode ONLY.
+    // NEVER touch playback speed for local/preloaded files or while a TQA2 route lease
+    // is armed — encoded_audio_export.rs aborts the sender whenever speed != 1.0.
+    let is_streaming_http = path.starts_with("http://") || path.starts_with("https://");
+    let route_armed = audio::route_mute::shared_route_mute().is_armed_any();
+    if request.is_none() && is_streaming_http && !route_armed && desired && current.is_finite() && duration.is_finite() && duration > 0.0 {
+        let err = position - current;
+        let cur_speed = controller.get_speed();
+        let nudging = STREAM_SYNC_NUDGING.load(Ordering::Relaxed);
+        let at_normal_speed = (cur_speed - 1.0).abs() <= 0.09 || nudging;
+        if at_normal_speed {
+            if err.abs() > 0.06 && err.abs() <= 1.5 {
+                let delta = (err.abs() * 0.25).clamp(0.03, 0.08) as f32;
+                let rate = if err > 0.0 { 1.0 + delta } else { 1.0 - delta };
+                if (cur_speed - rate).abs() > 0.01 {
+                    controller.set_speed(rate);
+                }
+                STREAM_SYNC_NUDGING.store(true, Ordering::Relaxed);
+            } else if nudging && (err.abs() <= 0.03 || err.abs() > 1.5) {
+                controller.set_speed(1.0);
+                STREAM_SYNC_NUDGING.store(false, Ordering::Relaxed);
+            }
+        }
+    } else if STREAM_SYNC_NUDGING.swap(false, Ordering::Relaxed) {
+        controller.set_speed(1.0);
+    }
+    if pending && allow_seek != 0 && duration.is_finite() && duration > 0.0 && position <= duration && current.is_finite() {
+        SYNC_CALIBRATION_APPLIED.store(i64::from(offset), Ordering::Relaxed);
+    }
+    1
 }
 
 #[no_mangle]
@@ -1179,11 +1461,11 @@ pub extern "C" fn on_app_focus_lost() {
 #[no_mangle]
 pub extern "C" fn on_app_focus_gained() {
     if let Ok(mut controller) = CONTROLLER.try_lock() {
-        controller.on_focus_gained();
+        guarded_focus_gained(&mut controller);
     } else {
         std::thread::spawn(|| {
             if let Ok(mut controller) = CONTROLLER.lock() {
-                controller.on_focus_gained();
+                guarded_focus_gained(&mut controller);
             }
         });
     }
@@ -1221,16 +1503,8 @@ fn string_to_c_char(s: String) -> *mut std::os::raw::c_char {
     // CString::new falharia nesse caso — troca por um placeholder em vez de
     // propagar o erro (essa funcao nao tem como retornar Result para o C ABI).
     std::ffi::CString::new(s)
-        .unwrap_or_else(|_| {
-            std::ffi::CString::new("ERROR:UNKNOWN:nome invalido (NUL embutido)").unwrap()
-        })
+        .unwrap_or_else(|_| std::ffi::CString::new("ERROR:nome invalido (NUL embutido)").unwrap())
         .into_raw()
-}
-
-/// Returns a failure as `ERROR:<CODE>:<detail>` (see `protocols::error_code`):
-/// Kotlin shows a translated message for `<CODE>` and logs `<detail>`.
-fn error_to_c_char(detail: impl std::fmt::Display) -> *mut std::os::raw::c_char {
-    string_to_c_char(protocols::error_code::to_wire(&detail.to_string()))
 }
 
 /// Libera uma string retornada por `smb_list_shares`, `smb_list_directory`,
@@ -1362,6 +1636,7 @@ pub extern "C" fn start_smb_playback(
         }
     };
 
+    let request = next_open_request();
     spawn_loading(move || {
         let internal_uri = target.to_internal();
         unsafe {
@@ -1375,20 +1650,19 @@ pub extern "C" fn start_smb_playback(
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         DOWNLOAD_MANAGER.set_playback_active(true);
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&internal_uri, f64::from(start_time_sec)) {
+            if let Err(e) = controller.load_at_with_initial_playing(&internal_uri, f64::from(start_time_sec), false) {
                 unsafe {
                     log(6, &format!("Error loading SMB video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
             } else {
+                if !commit_open(&mut controller, request, true) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "SMB video loaded successfully!");
                 }
@@ -1401,7 +1675,7 @@ pub extern "C" fn start_smb_playback(
 /// conexao"/"status de conexao" da UI — se isto tem sucesso, autenticacao e
 /// conectividade estao OK. Chamada BLOQUEANTE (I/O de rede sincrono) —
 /// Kotlin deve chamar isto de uma coroutine em `Dispatchers.IO`, nunca da UI
-/// thread. Retorna as shares separadas por `\n`, ou `"ERROR:<CODE>:<mensagem>"`.
+/// thread. Retorna as shares separadas por `\n`, ou `"ERROR:<mensagem>"`.
 #[no_mangle]
 pub extern "C" fn smb_list_shares(
     host: *const std::os::raw::c_char,
@@ -1413,7 +1687,7 @@ pub extern "C" fn smb_list_shares(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1431,14 +1705,14 @@ pub extern "C" fn smb_list_shares(
 
     match protocols::smb::list_shares(&target) {
         Ok(shares) => string_to_c_char(shares.join("\n")),
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
 /// T6.1/T6.4: lista um diretorio dentro de um share (navegacao do file
 /// browser SMB). `path` vazio = raiz do share. Chamada BLOQUEANTE, mesma
 /// ressalva de `smb_list_shares`. Cada linha do retorno e
-/// `nome\t{0|1}\ttamanho` (1 = diretorio), ou `"ERROR:<CODE>:<mensagem>"`.
+/// `nome\t{0|1}\ttamanho` (1 = diretorio), ou `"ERROR:<mensagem>"`.
 #[no_mangle]
 pub extern "C" fn smb_list_directory(
     host: *const std::os::raw::c_char,
@@ -1452,11 +1726,11 @@ pub extern "C" fn smb_list_directory(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let share = match cstr_to_string(share) {
             Some(s) => s,
-            None => return error_to_c_char("share invalido"),
+            None => return string_to_c_char("ERROR:share invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1489,38 +1763,8 @@ pub extern "C" fn smb_list_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
-}
-
-// A JNI scan cannot see its coroutine being cancelled; Kotlin forwards the cancellation through
-// `cancel_folder_scan` with the token it passed to the scan.
-static FOLDER_SCAN_CANCELS: std::sync::LazyLock<media_logic::cancel_registry::CancelRegistry> =
-    std::sync::LazyLock::new(|| {
-        media_logic::cancel_registry::CancelRegistry::new(std::time::Duration::from_secs(60))
-    });
-
-fn folder_scan_to_wire(
-    cancel_token: u64,
-    scan: impl FnOnce(
-        media_logic::session::InterruptHandle,
-    ) -> Result<protocols::folder_scan::ScanResult, String>,
-) -> *mut std::os::raw::c_char {
-    let guard = FOLDER_SCAN_CANCELS.register(cancel_token);
-    match scan(guard.handle().clone()) {
-        Ok(result) => string_to_c_char(format!(
-            "{}\t{}",
-            result.has_media as i32, result.completed_fully as i32
-        )),
-        Err(e) => error_to_c_char(e),
-    }
-}
-
-/// Stops the `*_scan_folder_has_media` call running under `cancel_token`, or the next one to
-/// start with it. Token `0` is never cancelled.
-#[no_mangle]
-pub extern "C" fn cancel_folder_scan(cancel_token: u64) {
-    FOLDER_SCAN_CANCELS.cancel(cancel_token);
 }
 
 /// Poda de pastas vazias (rede) — varredura recursiva "esta pasta tem alguma midia
@@ -1528,8 +1772,7 @@ pub extern "C" fn cancel_folder_scan(cancel_token: u64) {
 /// conexao para toda a subarvore, sem limite de profundidade fixo, com deadline de
 /// seguranca de 10s. Chamada BLOQUEANTE (pode levar ate o deadline inteiro numa
 /// arvore vazia grande) — Kotlin SEMPRE de `Dispatchers.IO`, nunca da UI thread.
-/// Retorna `"{0|1}\t{0|1}"` (has_media\tcompleted_fully) ou `"ERROR:<CODE>:<mensagem>"`.
-/// `cancel_token` (0 = none) lets `cancel_folder_scan` stop it between listings.
+/// Retorna `"{0|1}\t{0|1}"` (has_media\tcompleted_fully) ou `"ERROR:<mensagem>"`.
 #[no_mangle]
 pub extern "C" fn smb_scan_folder_has_media(
     host: *const std::os::raw::c_char,
@@ -1539,16 +1782,15 @@ pub extern "C" fn smb_scan_folder_has_media(
     domain: *const std::os::raw::c_char,
     share: *const std::os::raw::c_char,
     path: *const std::os::raw::c_char,
-    cancel_token: u64,
 ) -> *mut std::os::raw::c_char {
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let share = match cstr_to_string(share) {
             Some(s) => s,
-            None => return error_to_c_char("share invalido"),
+            None => return string_to_c_char("ERROR:share invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1565,9 +1807,13 @@ pub extern "C" fn smb_scan_folder_has_media(
     };
     let path = unsafe { cstr_to_string(path).unwrap_or_default() };
 
-    folder_scan_to_wire(cancel_token, |cancel| {
-        protocols::smb::scan_has_media(&target, &path, cancel)
-    })
+    match protocols::smb::scan_has_media(&target, &path) {
+        Ok(result) => string_to_c_char(format!(
+            "{}\t{}",
+            result.has_media as i32, result.completed_fully as i32
+        )),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
+    }
 }
 
 /// T6.4: inicia playback de um arquivo via FTP. Mesma logica de
@@ -1605,6 +1851,7 @@ pub extern "C" fn start_ftp_playback(
         }
     };
 
+    let request = next_open_request();
     spawn_loading(move || {
         let internal_uri = target.to_internal();
         unsafe {
@@ -1618,20 +1865,19 @@ pub extern "C" fn start_ftp_playback(
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         DOWNLOAD_MANAGER.set_playback_active(true);
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&internal_uri, f64::from(start_time_sec)) {
+            if let Err(e) = controller.load_at_with_initial_playing(&internal_uri, f64::from(start_time_sec), false) {
                 unsafe {
                     log(6, &format!("Error loading FTP video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
             } else {
+                if !commit_open(&mut controller, request, true) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "FTP video loaded successfully!");
                 }
@@ -1643,7 +1889,7 @@ pub extern "C" fn start_ftp_playback(
 /// T6.1/T6.4: lista um diretorio num servidor FTP (tambem serve de "testar
 /// conexao"). Chamada BLOQUEANTE, mesma ressalva de `smb_list_shares` —
 /// Kotlin SEMPRE de `Dispatchers.IO`. Cada linha do retorno e
-/// `nome\t{0|1}\ttamanho` (1 = diretorio), ou `"ERROR:<CODE>:<mensagem>"`.
+/// `nome\t{0|1}\ttamanho` (1 = diretorio), ou `"ERROR:<mensagem>"`.
 #[no_mangle]
 pub extern "C" fn ftp_list_directory(
     host: *const std::os::raw::c_char,
@@ -1655,7 +1901,7 @@ pub extern "C" fn ftp_list_directory(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1685,7 +1931,7 @@ pub extern "C" fn ftp_list_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -1698,12 +1944,11 @@ pub extern "C" fn ftp_scan_folder_has_media(
     username: *const std::os::raw::c_char,
     password: *const std::os::raw::c_char,
     path: *const std::os::raw::c_char,
-    cancel_token: u64,
 ) -> *mut std::os::raw::c_char {
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1717,9 +1962,13 @@ pub extern "C" fn ftp_scan_folder_has_media(
     };
     let path = unsafe { cstr_to_string(path).unwrap_or_default() };
 
-    folder_scan_to_wire(cancel_token, |cancel| {
-        protocols::ftp::scan_has_media(&target, &path, cancel)
-    })
+    match protocols::ftp::scan_has_media(&target, &path) {
+        Ok(result) => string_to_c_char(format!(
+            "{}\t{}",
+            result.has_media as i32, result.completed_fully as i32
+        )),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
+    }
 }
 
 /// T6.4: inicia playback de um arquivo via SFTP. Mesma logica de
@@ -1771,6 +2020,7 @@ pub extern "C" fn start_sftp_playback(
         return;
     }
 
+    let request = next_open_request();
     spawn_loading(move || {
         let internal_uri = target.to_internal();
         unsafe {
@@ -1784,20 +2034,19 @@ pub extern "C" fn start_sftp_playback(
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         DOWNLOAD_MANAGER.set_playback_active(true);
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&internal_uri, f64::from(start_time_sec)) {
+            if let Err(e) = controller.load_at_with_initial_playing(&internal_uri, f64::from(start_time_sec), false) {
                 unsafe {
                     log(6, &format!("Error loading SFTP video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
             } else {
+                if !commit_open(&mut controller, request, true) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "SFTP video loaded successfully!");
                 }
@@ -1822,7 +2071,7 @@ pub extern "C" fn sftp_list_directory(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1839,7 +2088,7 @@ pub extern "C" fn sftp_list_directory(
         }
     };
     if let Err(e) = target.validate() {
-        return error_to_c_char(e);
+        return string_to_c_char(format!("ERROR:{e}"));
     }
     let path = unsafe { cstr_to_string(path).unwrap_or_default() };
 
@@ -1859,7 +2108,13 @@ pub extern "C" fn sftp_list_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => {
+            if e.starts_with("ERROR:") {
+                string_to_c_char(e.replace('\n', " "))
+            } else {
+                string_to_c_char(format!("ERROR:{}", e.replace('\n', " ")))
+            }
+        }
     }
 }
 
@@ -1874,12 +2129,11 @@ pub extern "C" fn sftp_scan_folder_has_media(
     private_key: *const std::os::raw::c_char,
     expected_fingerprint: *const std::os::raw::c_char,
     path: *const std::os::raw::c_char,
-    cancel_token: u64,
 ) -> *mut std::os::raw::c_char {
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -1896,13 +2150,23 @@ pub extern "C" fn sftp_scan_folder_has_media(
         }
     };
     if let Err(e) = target.validate() {
-        return error_to_c_char(e);
+        return string_to_c_char(format!("ERROR:{e}"));
     }
     let path = unsafe { cstr_to_string(path).unwrap_or_default() };
 
-    folder_scan_to_wire(cancel_token, |cancel| {
-        protocols::sftp::scan_has_media(&target, &path, cancel)
-    })
+    match protocols::sftp::scan_has_media(&target, &path) {
+        Ok(result) => string_to_c_char(format!(
+            "{}\t{}",
+            result.has_media as i32, result.completed_fully as i32
+        )),
+        Err(e) => {
+            if e.starts_with("ERROR:") {
+                string_to_c_char(e.replace('\n', " "))
+            } else {
+                string_to_c_char(format!("ERROR:{}", e.replace('\n', " ")))
+            }
+        }
+    }
 }
 
 /// T6.2 / #57: Consulta o fingerprint SHA-256 da host key do servidor SFTP (TOFU) sem autenticar.
@@ -1913,16 +2177,22 @@ pub extern "C" fn sftp_probe_host_key(
 ) -> *mut std::os::raw::c_char {
     let host = match unsafe { cstr_to_string(host) } {
         Some(s) => s,
-        None => return error_to_c_char("host invalido"),
+        None => return string_to_c_char("ERROR:host invalido".into()),
     };
     let port = port.clamp(1, u16::MAX as i32) as u16;
     match protocols::sftp::probe_host_key(&host, port) {
         Ok(fp) => string_to_c_char(fp),
-        Err(e) => error_to_c_char(e),
+        Err(e) => {
+            if e.starts_with("ERROR:") {
+                string_to_c_char(e.replace('\n', " "))
+            } else {
+                string_to_c_char(format!("ERROR:{}", e.replace('\n', " ")))
+            }
+        }
     }
 }
 
-/// Drops the pooled SMB/SFTP/FTP/NFS sessions of a server (called when the user removes it).
+/// Drops the pooled SMB/SFTP sessions of a server (called when the user removes it).
 /// Does not block: the sessions are closed in the background.
 #[no_mangle]
 pub extern "C" fn smb_close_pooled_sessions(host: *const std::os::raw::c_char, port: i32) {
@@ -1935,20 +2205,6 @@ pub extern "C" fn smb_close_pooled_sessions(host: *const std::os::raw::c_char, p
 pub extern "C" fn sftp_close_pooled_sessions(host: *const std::os::raw::c_char, port: i32) {
     if let Some(host) = unsafe { cstr_to_string(host) } {
         protocols::sftp::close_pooled_sessions(&host, port.clamp(1, u16::MAX as i32) as u16);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn ftp_close_pooled_sessions(host: *const std::os::raw::c_char, port: i32) {
-    if let Some(host) = unsafe { cstr_to_string(host) } {
-        protocols::ftp::close_pooled_sessions(&host, port.clamp(1, u16::MAX as i32) as u16);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn nfs_close_pooled_sessions(host: *const std::os::raw::c_char, port: i32) {
-    if let Some(host) = unsafe { cstr_to_string(host) } {
-        protocols::nfs::close_pooled_sessions(&host, port.clamp(1, u16::MAX as i32) as u16);
     }
 }
 
@@ -1986,6 +2242,7 @@ pub extern "C" fn start_nfs_playback(
         }
     };
 
+    let request = next_open_request();
     spawn_loading(move || {
         let internal_uri = target.to_internal();
         unsafe {
@@ -1999,20 +2256,19 @@ pub extern "C" fn start_nfs_playback(
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         DOWNLOAD_MANAGER.set_playback_active(true);
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&internal_uri, f64::from(start_time_sec)) {
+            if let Err(e) = controller.load_at_with_initial_playing(&internal_uri, f64::from(start_time_sec), false) {
                 unsafe {
                     log(6, &format!("Error loading NFS video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
             } else {
+                if !commit_open(&mut controller, request, true) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "NFS video loaded successfully!");
                 }
@@ -2033,11 +2289,11 @@ pub extern "C" fn nfs_list_directory(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let export_path = match cstr_to_string(export_path) {
             Some(s) => s,
-            None => return error_to_c_char("export_path invalido"),
+            None => return string_to_c_char("ERROR:export_path invalido".into()),
         };
         protocols::nfs::NfsTarget {
             host,
@@ -2065,7 +2321,7 @@ pub extern "C" fn nfs_list_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -2078,16 +2334,15 @@ pub extern "C" fn nfs_scan_folder_has_media(
     export_path: *const std::os::raw::c_char,
     dir_path: *const std::os::raw::c_char,
     version: i32,
-    cancel_token: u64,
 ) -> *mut std::os::raw::c_char {
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let export_path = match cstr_to_string(export_path) {
             Some(s) => s,
-            None => return error_to_c_char("export_path invalido"),
+            None => return string_to_c_char("ERROR:export_path invalido".into()),
         };
         protocols::nfs::NfsTarget {
             host,
@@ -2099,9 +2354,13 @@ pub extern "C" fn nfs_scan_folder_has_media(
     };
     let dir_path = unsafe { cstr_to_string(dir_path).unwrap_or_default() };
 
-    folder_scan_to_wire(cancel_token, |cancel| {
-        protocols::nfs::scan_has_media(&target, &dir_path, cancel)
-    })
+    match protocols::nfs::scan_has_media(&target, &dir_path) {
+        Ok(result) => string_to_c_char(format!(
+            "{}\t{}",
+            result.has_media as i32, result.completed_fully as i32
+        )),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
+    }
 }
 
 /// T5.2/T5.4: Lista exports disponíveis num servidor NFS. Chamada BLOQUEANTE.
@@ -2112,13 +2371,13 @@ pub extern "C" fn nfs_list_exports(
 ) -> *mut std::os::raw::c_char {
     let host = match unsafe { cstr_to_string(host) } {
         Some(s) => s,
-        None => return error_to_c_char("host invalido"),
+        None => return string_to_c_char("ERROR:host invalido".into()),
     };
     let port = port.clamp(1, u16::MAX as i32) as u16;
 
     match protocols::nfs::list_exports(&host, port) {
         Ok(exports) => string_to_c_char(exports.join("\n")),
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -2164,6 +2423,7 @@ pub extern "C" fn start_webdav_playback(
         }
     };
 
+    let request = next_open_request();
     spawn_loading(move || {
         let internal_uri = target.to_internal();
         unsafe {
@@ -2177,20 +2437,19 @@ pub extern "C" fn start_webdav_playback(
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         DOWNLOAD_MANAGER.set_playback_active(true);
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&internal_uri, f64::from(start_time_sec)) {
+            if let Err(e) = controller.load_at_with_initial_playing(&internal_uri, f64::from(start_time_sec), false) {
                 unsafe {
                     log(6, &format!("Error loading WebDAV video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
             } else {
+                if !commit_open(&mut controller, request, true) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "WebDAV video loaded successfully!");
                 }
@@ -2214,11 +2473,11 @@ pub extern "C" fn webdav_list_directory(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let base_path = match cstr_to_string(base_path) {
             Some(s) => s,
-            None => return error_to_c_char("base_path invalido"),
+            None => return string_to_c_char("ERROR:base_path invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -2251,7 +2510,7 @@ pub extern "C" fn webdav_list_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -2267,16 +2526,15 @@ pub extern "C" fn webdav_scan_folder_has_media(
     password: *const std::os::raw::c_char,
     use_https: i32,
     accept_invalid_certs: i32,
-    cancel_token: u64,
 ) -> *mut std::os::raw::c_char {
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".into()),
         };
         let base_path = match cstr_to_string(base_path) {
             Some(s) => s,
-            None => return error_to_c_char("base_path invalido"),
+            None => return string_to_c_char("ERROR:base_path invalido".into()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -2293,9 +2551,13 @@ pub extern "C" fn webdav_scan_folder_has_media(
     };
     let dir_path = unsafe { cstr_to_string(dir_path).unwrap_or_default() };
 
-    folder_scan_to_wire(cancel_token, |cancel| {
-        protocols::webdav::scan_has_media(&target, &dir_path, cancel)
-    })
+    match protocols::webdav::scan_has_media(&target, &dir_path) {
+        Ok(result) => string_to_c_char(format!(
+            "{}\t{}",
+            result.has_media as i32, result.completed_fully as i32
+        )),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
+    }
 }
 
 /// T10.1: Varredura de servidores na rede local (mDNS + SSDP). Chamada BLOQUEANTE.
@@ -2316,14 +2578,14 @@ pub extern "C" fn discovery_scan_network(timeout_ms: u32) -> *mut std::os::raw::
 }
 
 /// T7.2: Obtém o Device Description XML de um servidor DLNA e retorna detalhes (friendlyName, controlURL, icon).
-/// Chamada BLOQUEANTE. Retorna "OK\t{friendlyName}\t{controlURL}\t{iconUrl}" ou "ERROR:<CODE>:<msg>".
+/// Chamada BLOQUEANTE. Retorna "OK\t{friendlyName}\t{controlURL}\t{iconUrl}" ou "ERROR:<msg>".
 #[no_mangle]
 pub extern "C" fn dlna_get_device_description(
     location: *const std::os::raw::c_char,
 ) -> *mut std::os::raw::c_char {
     let location_str = match unsafe { cstr_to_string(location) } {
         Some(s) => s,
-        None => return error_to_c_char("location invalida"),
+        None => return string_to_c_char("ERROR:location invalida".into()),
     };
 
     match protocols::dlna::fetch_device_description(&location_str) {
@@ -2333,7 +2595,7 @@ pub extern "C" fn dlna_get_device_description(
             dev.control_url,
             dev.icon_url.unwrap_or_default()
         )),
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -2349,7 +2611,7 @@ pub extern "C" fn dlna_browse_directory(
 ) -> *mut std::os::raw::c_char {
     let control_url = match unsafe { cstr_to_string(control_url) } {
         Some(s) => s,
-        None => return error_to_c_char("control_url invalida"),
+        None => return string_to_c_char("ERROR:control_url invalida".into()),
     };
     let object_id = unsafe { cstr_to_string(object_id).unwrap_or_else(|| "0".to_string()) };
 
@@ -2375,7 +2637,7 @@ pub extern "C" fn dlna_browse_directory(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace('\n', " "))),
     }
 }
 
@@ -2387,7 +2649,7 @@ pub extern "C" fn hls_probe_variants(
 ) -> *mut std::os::raw::c_char {
     let url_str = match unsafe { cstr_to_string(url) } {
         Some(s) => s,
-        None => return error_to_c_char("URL invalida"),
+        None => return string_to_c_char("ERROR:URL invalida".into()),
     };
 
     match protocols::hls::fetch_and_probe_variants(&url_str) {
@@ -2412,7 +2674,7 @@ pub extern "C" fn hls_probe_variants(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{e}")),
     }
 }
 
@@ -2424,7 +2686,7 @@ pub extern "C" fn dash_probe_representations(
 ) -> *mut std::os::raw::c_char {
     let url_str = match unsafe { cstr_to_string(url) } {
         Some(s) => s,
-        None => return error_to_c_char("URL invalida"),
+        None => return string_to_c_char("ERROR:URL invalida".into()),
     };
 
     match protocols::dash::fetch_and_probe_representations(&url_str) {
@@ -2449,7 +2711,7 @@ pub extern "C" fn dash_probe_representations(
                 .collect();
             string_to_c_char(lines.join("\n"))
         }
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{e}")),
     }
 }
 
@@ -2458,19 +2720,21 @@ pub extern "C" fn dash_probe_representations(
 /// arquivo, para a UI poder avisar o usuario (doc, secao 7, aviso
 /// explicito). Chamada BLOQUEANTE (rede sincrona) — chamar de
 /// `Dispatchers.IO`. Retorno: `"OK\t{seekable 0|1}\t{content_length ou -1}"`
-/// ou `"ERROR:<CODE>:<mensagem>"`.
+/// ou `"ERROR:<mensagem>"`.
 #[no_mangle]
 pub extern "C" fn probe_http_url(url: *const std::os::raw::c_char) -> *mut std::os::raw::c_char {
     let url = match unsafe { cstr_to_string(url) } {
         Some(s) => s,
-        None => return error_to_c_char("URL invalida"),
+        None => return string_to_c_char("ERROR:URL invalida".into()),
     };
     let caps = protocols::http::probe(&url);
     if !caps.reachable {
-        return error_to_c_char(
+        return string_to_c_char(format!(
+            "ERROR:{}",
             caps.error
-                .unwrap_or_else(|| format!("HTTP {}", caps.status)),
-        );
+                .unwrap_or_else(|| format!("HTTP {}", caps.status))
+                .replace('\n', " ")
+        ));
     }
     string_to_c_char(format!(
         "OK\t{}\t{}",
@@ -2490,16 +2754,45 @@ pub extern "C" fn probe_http_url(url: *const std::os::raw::c_char) -> *mut std::
 /// imediatamente.
 #[no_mangle]
 pub extern "C" fn start_video_playback(path: *const std::os::raw::c_char, start_time_sec: f32) {
+    let _ = start_video_playback_impl(path, start_time_sec, true, true);
+}
+
+/// Async paused open at zero. A best-effort video preview does not imply readiness.
+#[no_mangle]
+pub extern "C" fn start_video_playback_paused(path: *const std::os::raw::c_char) -> i64 {
+    start_video_playback_impl(path, 0.0, false, true)
+}
+
+#[no_mangle]
+pub extern "C" fn start_video_playback_silent(path: *const std::os::raw::c_char) -> i64 {
+    start_video_playback_impl(path, 0.0, false, false)
+}
+
+/// 0 loading, 1 opened, -1 failed, -2 invalid or superseded. Not frame readiness.
+#[no_mangle]
+pub extern "C" fn paused_open_status(id: i64) -> i32 {
+    OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).status(id)
+}
+
+fn start_video_playback_impl(path: *const std::os::raw::c_char, start_time_sec: f32, initial_playing: bool, local_audio: bool) -> i64 {
     // Ver comentario em start_smb_playback.
     core::thumbnail::cancel_strip_generation();
     if path.is_null() {
-        return;
+        return 0;
     }
     let c_str = unsafe { std::ffi::CStr::from_ptr(path) };
     let path_str = match c_str.to_str() {
         Ok(s) => s.to_string(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
+
+    let request = {
+        let mut requests = OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let request = requests.begin();
+        if !initial_playing { requests.pause(request); }
+        request
+    };
+    if request == 0 { return 0; }
 
     spawn_loading(move || {
         unsafe {
@@ -2507,38 +2800,43 @@ pub extern "C" fn start_video_playback(path: *const std::os::raw::c_char, start_
         }
 
         reset_3d_mode();
-        reset_quality_for_new_video();
         if path_str.starts_with("http://") || path_str.starts_with("https://") {
             DOWNLOAD_MANAGER.set_playback_active(true);
         }
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
             apply_playback_preferences_before_load(&mut controller);
-            if let Err(e) = controller.load_at(&path_str, f64::from(start_time_sec)) {
+            // The non-blocking volume setter may have met a busy controller.
+            // Apply its latest value under this lock before creating audio output.
+            controller.set_volume(f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed)));
+            if let Err(e) = controller.load_with_audio_policy(&path_str, f64::from(start_time_sec), false, !initial_playing, local_audio) {
                 unsafe {
                     log(6, &format!("Error loading video: {:?}", e));
                 }
                 set_last_playback_error(format!("{:?}", e));
-                set_quality_content_fps(0.0);
+                OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).complete(request, false);
             } else {
+                if !commit_open(&mut controller, request, initial_playing) { return; }
                 apply_screen_mode_after_load(&controller);
-                set_quality_content_fps(controller.video_fps());
                 unsafe {
                     log(4, "Video loaded successfully!");
                 }
             }
+        } else {
+            OPEN_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).complete(request, false);
         }
     });
+    request
 }
 
 #[no_mangle]
 pub extern "C" fn stop_video_playback() {
+    let request = next_open_request();
     DOWNLOAD_MANAGER.set_playback_active(false);
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.set_content_fps(0.0);
-    }
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.stop();
         }
     });
@@ -2548,62 +2846,38 @@ pub extern "C" fn stop_video_playback() {
 /// herde modo de tela, contadores ou sessão anterior em processos em cache.
 #[no_mangle]
 pub extern "C" fn reset_process_state() {
-    if let Ok(mut lock) = ACTIVE_LUT.write() {
-        if lock.is_some() {
-            *lock = None;
-            LUT_GENERATION_COUNTER.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    let request = next_open_request();
     DOWNLOAD_MANAGER.set_playback_active(false);
-    if let Ok(mut qc) = QUALITY_CONTROLLER.lock() {
-        qc.set_content_fps(0.0);
-    }
     if let Ok(mut controller) = CONTROLLER.try_lock() {
-        controller.stop();
+        if current_open_request(request) { controller.stop(); }
     } else {
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             if let Ok(mut controller) = CONTROLLER.lock() {
-                controller.stop();
+                if current_open_request(request) { controller.stop(); }
             }
         });
     }
     LOADING_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
     FEEDBACK_EVENT.store(0, std::sync::atomic::Ordering::SeqCst);
     SCREEN_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
-    INITIAL_ORIENTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
-    INITIAL_ORIENTATION_YAW.store(0, std::sync::atomic::Ordering::SeqCst);
-    INITIAL_ORIENTATION_PITCH.store(0, std::sync::atomic::Ordering::SeqCst);
-    INITIAL_ORIENTATION_ROLL.store(0, std::sync::atomic::Ordering::SeqCst);
     SWAP_EYES.store(false, std::sync::atomic::Ordering::SeqCst);
-    MONO_VIEW.store(false, std::sync::atomic::Ordering::SeqCst);
     KEYBOARD_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     SCREEN_MODE_OVERRIDE.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
     LAST_FRAMES_DECODED.store(0, std::sync::atomic::Ordering::SeqCst);
     LAST_FRAMES_OUTPUT.store(0, std::sync::atomic::Ordering::SeqCst);
     LAST_FRAMES_DROPPED.store(0, std::sync::atomic::Ordering::SeqCst);
     LAST_NETWORK_BYTES.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_VIDEO_QUEUE_DEPTH.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_VIDEO_PRESENTATION_PENDING.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_NETWORK_LAST_BLOCK_FETCH_MS.store(0.0, std::sync::atomic::Ordering::SeqCst);
-    LAST_NETWORK_LAST_BLOCK_MIBS.store(0.0, std::sync::atomic::Ordering::SeqCst);
-    LAST_NETWORK_BLOCKS_FETCHED.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_NETWORK_BLOCKS_DISCARDED.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_NETWORK_FETCH_FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_AUDIO_QUEUE_DEPTH.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_DECODE_ERROR_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_DEMUX_CORRUPT_PACKET_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_AUDIO_UNDERRUN_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_SEEK_LATENCY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
-    LAST_AV_DRIFT_MS.store(0.0, std::sync::atomic::Ordering::SeqCst);
     DESIRED_AUDIO_TRACK.store(0, std::sync::atomic::Ordering::Relaxed);
     SUBTITLE_OFFSET_MS.store(0, std::sync::atomic::Ordering::Relaxed);
     PLAYBACK_SPEED_BITS.store(0x3F800000, std::sync::atomic::Ordering::Relaxed);
-    LAST_VIDEO_HDR.store(0, Ordering::Relaxed);
     ERROR_RING.clear();
 }
 
 #[no_mangle]
 pub extern "C" fn seek_video_playback(position: f32) {
+    // This legacy seek may rebuild the controller session. Revoke any
+    // paused-open success before scheduling it, even if the seek later fails.
+    let request = next_open_request();
     // Direcao do icone tem que sair ANTES do spawn_loading: depois do seek a
     // posicao corrente ja e a de destino. try_lock pra nunca atrasar a UI
     // thread — sem posicao conhecida o overlay so nao dispara.
@@ -2618,6 +2892,7 @@ pub extern "C" fn seek_video_playback(position: f32) {
 
     spawn_loading(move || {
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             if let Err(e) = controller.seek(position as f64) {
                 unsafe {
                     log(6, &format!("Error seeking video: {e}"));
@@ -2662,26 +2937,15 @@ pub extern "C" fn get_playback_speed() -> f32 {
 
 #[no_mangle]
 pub extern "C" fn cycle_audio_track() {
+    // Audio track switching can rebuild the session, so old open IDs cannot
+    // attest to its outcome. Barrier seeks do not use this path.
+    let request = next_open_request();
     spawn_loading(move || {
         if let Ok(mut controller) = CONTROLLER.lock() {
+            if !current_open_request(request) { return; }
             controller.cycle_audio_track();
         }
     });
-}
-
-#[no_mangle]
-pub extern "C" fn request_audio_reopen() {
-    // Called from Android's AudioDeviceCallback on the main thread during VRActivity.onCreate()
-    // (#306): never block on CONTROLLER.lock() if a background load/seek currently holds it.
-    if let Ok(controller) = CONTROLLER.try_lock() {
-        controller.request_audio_reopen();
-    } else {
-        std::thread::spawn(|| {
-            if let Ok(controller) = CONTROLLER.lock() {
-                controller.request_audio_reopen();
-            }
-        });
-    }
 }
 
 #[no_mangle]
@@ -2690,15 +2954,6 @@ pub extern "C" fn get_audio_track_count() -> u32 {
     // Se o lock estiver ocupado (load_at em background), devolve 0 sem bloquear a render thread.
     media_logic::session::try_sample_or(&CONTROLLER, 0, |controller| {
         controller.audio_track_count() as u32
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn get_audio_track_index() -> u32 {
-    // try_sample_or: chamada periodica do render loop (C++ HUD / telemetry a 90Hz).
-    // Se o lock estiver ocupado (load_at em background), devolve 0 sem bloquear a render thread.
-    media_logic::session::try_sample_or(&CONTROLLER, 0, |controller| {
-        controller.audio_track_index() as u32
     })
 }
 
@@ -3027,8 +3282,7 @@ pub extern "C" fn thumbnail_session_metadata(handle: u64) -> *mut std::os::raw::
     }
 }
 
-/// Decodes one RGBA frame (`max_width * max_height * 4` bytes) from an open session. The session stays
-/// open (its metadata may now carry a visually detected stereo layout) until `thumbnail_session_close`.
+/// Decodes one RGBA frame (`max_width * max_height * 4` bytes) from an open session, consuming it.
 /// BLOCKING. Null on any failure; free the buffer with `free_rust_thumbnail_buffer`.
 #[no_mangle]
 pub extern "C" fn thumbnail_session_decode(
@@ -3227,12 +3481,12 @@ pub extern "C" fn cancel_thumbnail_strip_generation() {
 }
 
 /// Runs `core::metadata::extract` and serializes the result into a wire string
-/// (freed with `free_rust_string`), or `"ERROR:<CODE>:<msg>"` on failure. Reused across
+/// (freed with `free_rust_string`), or `"ERROR:<msg>"` on failure. Reused across
 /// local and network metadata functions.
 fn metadata_to_c_char(internal_uri: &str) -> *mut std::os::raw::c_char {
     match core::metadata::extract(internal_uri) {
         Ok(meta) => string_to_c_char(media_logic::metadata_wire::encode(&meta)),
-        Err(e) => error_to_c_char(e),
+        Err(e) => string_to_c_char(format!("ERROR:{}", e.replace(['\n', '\t'], " "))),
     }
 }
 
@@ -3248,7 +3502,7 @@ pub extern "C" fn read_media_metadata(
 ) -> *mut std::os::raw::c_char {
     let path = match unsafe { cstr_to_string(path) } {
         Some(s) => s,
-        None => return error_to_c_char("caminho invalido"),
+        None => return string_to_c_char("ERROR:caminho invalido".to_string()),
     };
     metadata_to_c_char(&path)
 }
@@ -3267,15 +3521,15 @@ pub extern "C" fn smb_read_metadata(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".to_string()),
         };
         let share = match cstr_to_string(share) {
             Some(s) => s,
-            None => return error_to_c_char("share invalido"),
+            None => return string_to_c_char("ERROR:share invalido".to_string()),
         };
         let path = match cstr_to_string(path) {
             Some(s) => s,
-            None => return error_to_c_char("caminho invalido"),
+            None => return string_to_c_char("ERROR:caminho invalido".to_string()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -3305,11 +3559,11 @@ pub extern "C" fn ftp_read_metadata(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".to_string()),
         };
         let path = match cstr_to_string(path) {
             Some(s) => s,
-            None => return error_to_c_char("caminho invalido"),
+            None => return string_to_c_char("ERROR:caminho invalido".to_string()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -3339,11 +3593,11 @@ pub extern "C" fn sftp_read_metadata(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".to_string()),
         };
         let path = match cstr_to_string(path) {
             Some(s) => s,
-            None => return error_to_c_char("caminho invalido"),
+            None => return string_to_c_char("ERROR:caminho invalido".to_string()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -3360,7 +3614,7 @@ pub extern "C" fn sftp_read_metadata(
         }
     };
     if target.validate().is_err() {
-        return error_to_c_char("credenciais SFTP invalidas");
+        return string_to_c_char("ERROR:credenciais SFTP invalidas".to_string());
     }
     metadata_to_c_char(&target.to_internal())
 }
@@ -3377,15 +3631,15 @@ pub extern "C" fn nfs_read_metadata(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".to_string()),
         };
         let export_path = match cstr_to_string(export_path) {
             Some(s) => s,
-            None => return error_to_c_char("export invalido"),
+            None => return string_to_c_char("ERROR:export invalido".to_string()),
         };
         let file_path = match cstr_to_string(file_path) {
             Some(s) => s,
-            None => return error_to_c_char("caminho invalido"),
+            None => return string_to_c_char("ERROR:caminho invalido".to_string()),
         };
         protocols::nfs::NfsTarget {
             host,
@@ -3413,15 +3667,15 @@ pub extern "C" fn webdav_read_metadata(
     let target = unsafe {
         let host = match cstr_to_string(host) {
             Some(s) => s,
-            None => return error_to_c_char("host invalido"),
+            None => return string_to_c_char("ERROR:host invalido".to_string()),
         };
         let base_path = match cstr_to_string(base_path) {
             Some(s) => s,
-            None => return error_to_c_char("base_path invalido"),
+            None => return string_to_c_char("ERROR:base_path invalido".to_string()),
         };
         let file_path = match cstr_to_string(file_path) {
             Some(s) => s,
-            None => return error_to_c_char("caminho invalido"),
+            None => return string_to_c_char("ERROR:caminho invalido".to_string()),
         };
         let username = cstr_to_string(username).unwrap_or_default();
         let password = cstr_to_string(password).unwrap_or_default();
@@ -3566,18 +3820,6 @@ pub extern "C" fn get_subtitle_track_info_wire() -> *mut std::os::raw::c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn get_audio_track_info_wire() -> *mut std::os::raw::c_char {
-    if let Ok(controller) = CONTROLLER.try_lock() {
-        let wire = media_logic::track_info::format_audio_track_info_wire(
-            controller.get_available_audio_tracks(),
-        );
-        string_to_c_char(wire)
-    } else {
-        string_to_c_char(String::new())
-    }
-}
-
-#[no_mangle]
 pub extern "C" fn get_active_subtitle_text(
     out_buf: *mut std::os::raw::c_char,
     max_len: usize,
@@ -3651,7 +3893,7 @@ pub struct AssSubtitleInfo {
 #[no_mangle]
 pub extern "C" fn has_active_pgs() -> bool {
     if let Ok(controller) = CONTROLLER.try_lock() {
-        controller.with_active_pgs(|_| ()).is_some()
+        controller.get_active_pgs().is_some()
     } else {
         false
     }
@@ -3667,8 +3909,8 @@ pub extern "C" fn get_active_pgs_info(
     out_screen_h: *mut u16,
 ) -> bool {
     if let Ok(controller) = CONTROLLER.try_lock() {
-        return controller
-            .with_active_pgs(|pgs| unsafe {
+        if let Some(pgs) = controller.get_active_pgs() {
+            unsafe {
                 if !out_x.is_null() {
                     *out_x = pgs.x;
                 }
@@ -3687,8 +3929,9 @@ pub extern "C" fn get_active_pgs_info(
                 if !out_screen_h.is_null() {
                     *out_screen_h = pgs.screen_height;
                 }
-            })
-            .is_some();
+            }
+            return true;
+        }
     }
     false
 }
@@ -3696,8 +3939,8 @@ pub extern "C" fn get_active_pgs_info(
 #[no_mangle]
 pub extern "C" fn get_active_pgs_id() -> u64 {
     if let Ok(controller) = CONTROLLER.try_lock() {
-        if let Some(id) = controller.with_active_pgs(|pgs| pgs.start_ms) {
-            return id;
+        if let Some(pgs) = controller.get_active_pgs() {
+            return pgs.start_ms;
         }
     }
     0
@@ -3709,14 +3952,12 @@ pub extern "C" fn copy_active_pgs_rgba(out_buf: *mut u8, max_len: usize) -> u32 
         return 0;
     }
     if let Ok(controller) = CONTROLLER.try_lock() {
-        if let Some(copy_len) = controller.with_active_pgs(|pgs| {
+        if let Some(pgs) = controller.get_active_pgs() {
             let copy_len = pgs.rgba.len().min(max_len);
             unsafe {
                 std::ptr::copy_nonoverlapping(pgs.rgba.as_ptr(), out_buf, copy_len);
             }
-            copy_len as u32
-        }) {
-            return copy_len;
+            return copy_len as u32;
         }
     }
     0
@@ -3725,7 +3966,7 @@ pub extern "C" fn copy_active_pgs_rgba(out_buf: *mut u8, max_len: usize) -> u32 
 #[no_mangle]
 pub extern "C" fn has_active_ass() -> bool {
     if let Ok(controller) = CONTROLLER.try_lock() {
-        controller.with_active_ass_event(|_, _| ()).is_some()
+        controller.get_active_ass_event().is_some()
     } else {
         false
     }
@@ -3740,64 +3981,60 @@ pub extern "C" fn get_active_ass_info(
     max_spans: usize,
 ) -> bool {
     if let Ok(controller) = CONTROLLER.try_lock() {
-        return controller
-            .with_active_ass_event(|event, script_info| {
-                if !out_info.is_null() {
-                    let info = AssSubtitleInfo {
-                        alignment: event.alignment as u32,
-                        has_pos: if event.pos.is_some() { 1 } else { 0 },
-                        pos_x: event.pos.map(|p| p.0).unwrap_or(0.0),
-                        pos_y: event.pos.map(|p| p.1).unwrap_or(0.0),
-                        play_res_x: script_info.play_res_x as f32,
-                        play_res_y: script_info.play_res_y as f32,
-                        start_ms: event.start_ms,
-                        end_ms: event.end_ms,
-                        span_count: event.spans.len().min(max_spans) as u32,
+        if let Some((event, script_info)) = controller.get_active_ass_event() {
+            if !out_info.is_null() {
+                let info = AssSubtitleInfo {
+                    alignment: event.alignment as u32,
+                    has_pos: if event.pos.is_some() { 1 } else { 0 },
+                    pos_x: event.pos.map(|p| p.0).unwrap_or(0.0),
+                    pos_y: event.pos.map(|p| p.1).unwrap_or(0.0),
+                    play_res_x: script_info.play_res_x as f32,
+                    play_res_y: script_info.play_res_y as f32,
+                    start_ms: event.start_ms,
+                    end_ms: event.end_ms,
+                    span_count: event.spans.len().min(max_spans) as u32,
+                };
+                unsafe {
+                    *out_info = info;
+                }
+            }
+
+            if !out_text.is_null() && max_text_len > 0 {
+                let bytes = event.text.as_bytes();
+                let copy_len = bytes.len().min(max_text_len - 1);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_text as *mut u8, copy_len);
+                    *out_text.add(copy_len) = 0;
+                }
+            }
+
+            if !out_spans.is_null() && max_spans > 0 {
+                let count = event.spans.len().min(max_spans);
+                let mut current_offset: u32 = 0;
+                for i in 0..count {
+                    let span = &event.spans[i];
+                    let span_len = span.text.len() as u32;
+                    let ffi_span = AssSpanFfi {
+                        char_offset: current_offset,
+                        char_length: span_len,
+                        r: span.colour.r,
+                        g: span.colour.g,
+                        b: span.colour.b,
+                        a: span.colour.a,
+                        bold: if span.bold { 1 } else { 0 },
+                        italic: if span.italic { 1 } else { 0 },
+                        _reserved: 0,
+                        font_size: span.font_size,
                     };
                     unsafe {
-                        *out_info = info;
+                        *out_spans.add(i) = ffi_span;
                     }
+                    current_offset += span_len;
                 }
+            }
 
-                if !out_text.is_null() && max_text_len > 0 {
-                    let bytes = event.text.as_bytes();
-                    let copy_len = bytes.len().min(max_text_len - 1);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            out_text as *mut u8,
-                            copy_len,
-                        );
-                        *out_text.add(copy_len) = 0;
-                    }
-                }
-
-                if !out_spans.is_null() && max_spans > 0 {
-                    let count = event.spans.len().min(max_spans);
-                    let mut current_offset: u32 = 0;
-                    for i in 0..count {
-                        let span = &event.spans[i];
-                        let span_len = span.text.len() as u32;
-                        let ffi_span = AssSpanFfi {
-                            char_offset: current_offset,
-                            char_length: span_len,
-                            r: span.colour.r,
-                            g: span.colour.g,
-                            b: span.colour.b,
-                            a: span.colour.a,
-                            bold: if span.bold { 1 } else { 0 },
-                            italic: if span.italic { 1 } else { 0 },
-                            _reserved: 0,
-                            font_size: span.font_size,
-                        };
-                        unsafe {
-                            *out_spans.add(i) = ffi_span;
-                        }
-                        current_offset += span_len;
-                    }
-                }
-            })
-            .is_some();
+            return true;
+        }
     }
     false
 }
@@ -3912,112 +4149,4 @@ pub extern "C" fn download_get_stats(
 #[no_mangle]
 pub extern "C" fn download_set_playback_active(active: u32) {
     DOWNLOAD_MANAGER.set_playback_active(active != 0);
-}
-
-// ---------------------------------------------------------------------------
-// 3D .cube Color LUT
-// ---------------------------------------------------------------------------
-
-struct ActiveLutState {
-    size: u32,
-    data: Vec<u8>,
-}
-
-static ACTIVE_LUT: Lazy<RwLock<Option<ActiveLutState>>> = Lazy::new(|| RwLock::new(None));
-static LUT_GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[no_mangle]
-pub extern "C" fn load_video_lut_cube(data: *const u8, len: usize) -> i32 {
-    if data.is_null() || len == 0 {
-        return 0;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    match media_logic::lut::parse_cube_lut_bytes(slice) {
-        Ok(lut) => {
-            if let Ok(mut lock) = ACTIVE_LUT.write() {
-                *lock = Some(ActiveLutState {
-                    size: lut.size,
-                    data: lut.data,
-                });
-                LUT_GENERATION_COUNTER.fetch_add(1, Ordering::SeqCst);
-                1
-            } else {
-                0
-            }
-        }
-        Err(e) => {
-            log::warn!("load_video_lut_cube failed: {e}");
-            0
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn clear_video_lut() {
-    if let Ok(mut lock) = ACTIVE_LUT.write() {
-        if lock.is_some() {
-            *lock = None;
-            LUT_GENERATION_COUNTER.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn get_video_lut_generation() -> u64 {
-    LUT_GENERATION_COUNTER.load(Ordering::SeqCst)
-}
-
-#[no_mangle]
-pub extern "C" fn copy_video_lut_rgba8(
-    out_buf: *mut u8,
-    capacity: usize,
-    out_size: *mut u32,
-) -> i32 {
-    if out_size.is_null() {
-        return -1;
-    }
-    if let Ok(lock) = ACTIVE_LUT.read() {
-        match lock.as_ref() {
-            Some(lut) => {
-                unsafe {
-                    *out_size = lut.size;
-                }
-                let needed = lut.data.len();
-                if out_buf.is_null() {
-                    return needed as i32;
-                }
-                if capacity < needed {
-                    return -1;
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(lut.data.as_ptr(), out_buf, needed);
-                }
-                needed as i32
-            }
-            None => {
-                unsafe {
-                    *out_size = 0;
-                }
-                0
-            }
-        }
-    } else {
-        -1
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Network connection timeout configuration
-// ---------------------------------------------------------------------------
-
-/// Configures the global network connection/request timeout in seconds.
-#[no_mangle]
-pub extern "C" fn set_network_connect_timeout_secs(secs: u32) {
-    protocols::set_connect_timeout_secs(secs as u64);
-}
-
-/// Returns the configured global network connection/request timeout in seconds.
-#[no_mangle]
-pub extern "C" fn get_network_connect_timeout_secs() -> u32 {
-    protocols::get_connect_timeout_secs() as u32
 }

@@ -1,30 +1,150 @@
 #version 450
-#extension GL_GOOGLE_include_directive : require
 
 // Fragment shader para projeções Cubemap e Equi-Angular Cubemap (EAC).
 // Suporta layouts 3x2 padrão, YouTube EAC 3x2, 6x1 horizontal e Cross,
 // com proteção anti-seam, correção de distorção angular EAC, estereoscopia
 // SBS/OU por olho e upscaling SGSR1 adaptativo.
 
-#include "video_common.glsl"
+layout(set = 0, binding = 0) uniform sampler2D videoTexture;
 
 layout(location = 0) in vec2  vTexCoord;
 layout(location = 1) flat in int vEye;
 layout(location = 2) flat in int vSwapEyes;
 layout(location = 3) flat in int vStereoLayout;
 layout(location = 4) flat in float vSharpness;
-layout(location = 5) flat in float vHdrLuminance;
+layout(location = 5) flat in int vUpscalingMode;
 layout(location = 6) flat in int vCubemapLayout;
 layout(location = 7) flat in int vProjectionType;
 layout(location = 8) in vec3 vWorldDirection;
 layout(location = 9) flat in int vIsHdr;
 layout(location = 10) flat in vec2 vTexelSize;
 layout(location = 11) flat in float vColorTemperature;
-layout(location = 12) flat in vec4 vVideoCrop;
 
 layout(location = 0) out vec4 outColor;
 
 const float PI = 3.14159265358979323846;
+
+// T-HDR (Fase 2, primeira versao) — ver o comentario completo em video.frag.
+vec3 PqEotf(vec3 pq) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    vec3 p = pow(clamp(pq, 0.0, 1.0), vec3(1.0 / m2));
+    vec3 num = max(p - c1, 0.0);
+    vec3 den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, vec3(1.0 / m1));
+}
+
+// BT.2100 HLG: inverso da OETF -> luz de cena -> OOTF do sistema (gamma 1.2,
+// pico nominal de 1000 nits) -> nits de display.
+vec3 HlgToDisplayNits(vec3 hlg) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    vec3 e = clamp(hlg, 0.0, 1.0);
+    vec3 sceneLight = mix((exp((e - c) / a) + b) / 12.0, e * e / 3.0, lessThanEqual(e, vec3(0.5)));
+    float ys = dot(sceneLight, vec3(0.2627, 0.6780, 0.0593));
+    return sceneLight * pow(max(ys, 1e-6), 0.2) * 1000.0;
+}
+
+// Primarias BT.2020 -> BT.709 (ITU-R BT.2087), em luz linear. Coluna a coluna (GLSL).
+const mat3 kBt2020ToBt709 = mat3(
+     1.6605, -0.1246, -0.0182,
+    -0.5876,  1.1329, -0.1006,
+    -0.0728, -0.0083,  1.1187);
+
+// `transfer`: 1 = PQ, 2 = HLG (mesmo codigo de get_video_is_hdr).
+vec3 TonemapHdrToSdr(vec3 hdrColor, int transfer) {
+    vec3 nits = (transfer == 2) ? HlgToDisplayNits(hdrColor) : PqEotf(hdrColor) * 10000.0;
+    vec3 scene = max(kBt2020ToBt709 * (nits / 100.0), vec3(0.0));
+    vec3 tonemapped = scene / (1.0 + scene);
+    return pow(clamp(tonemapped, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+// Planckian locus approximation (Kelvin 2700K a 6500K / Night Mode ~3000K)
+vec3 ApplyColorTemperature(vec3 color, float tempK) {
+    float t = tempK / 100.0;
+    vec3 tempColor;
+    if (t <= 66.0) {
+        tempColor.r = 1.0;
+    } else {
+        tempColor.r = clamp(1.292 * pow(t - 60.0, -0.1332), 0.0, 1.0);
+    }
+
+    if (t <= 66.0) {
+        tempColor.g = clamp(0.3901 * log(max(t, 1.0)) - 0.6318, 0.0, 1.0);
+    } else {
+        tempColor.g = clamp(1.130 * pow(t - 60.0, -0.0755), 0.0, 1.0);
+    }
+
+    if (t >= 66.0) {
+        tempColor.b = 1.0;
+    } else if (t <= 19.0) {
+        tempColor.b = 0.0;
+    } else {
+        tempColor.b = clamp(0.5432 * log(max(t - 10.0, 1.0)) - 1.1962, 0.0, 1.0);
+    }
+
+    return color * tempColor;
+}
+
+// Kernel adaptativo SGSR1 para upscaling e nitidez de vídeo
+vec3 ApplySGSR1(vec2 uv, float sharpness, vec2 texelSize) {
+    vec2 dx = vec2(texelSize.x, 0.0);
+    vec2 dy = vec2(0.0, texelSize.y);
+
+    vec3 c  = texture(videoTexture, uv).rgb;
+    vec3 n  = texture(videoTexture, uv + dy).rgb;
+    vec3 s  = texture(videoTexture, uv - dy).rgb;
+    vec3 e  = texture(videoTexture, uv + dx).rgb;
+    vec3 w  = texture(videoTexture, uv - dx).rgb;
+    vec3 ne = texture(videoTexture, uv + dx + dy).rgb;
+    vec3 nw = texture(videoTexture, uv - dx + dy).rgb;
+    vec3 se = texture(videoTexture, uv + dx - dy).rgb;
+    vec3 sw = texture(videoTexture, uv - dx - dy).rgb;
+
+    const vec3 luma = vec3(0.299, 0.587, 0.114);
+    float lC  = dot(c, luma);
+    float lN  = dot(n, luma);
+    float lS  = dot(s, luma);
+    float lE  = dot(e, luma);
+    float lW  = dot(w, luma);
+    float lNE = dot(ne, luma);
+    float lNW = dot(nw, luma);
+    float lSE = dot(se, luma);
+    float lSW = dot(sw, luma);
+
+    float gradH = abs((lNW + 2.0 * lW + lSW) - (lNE + 2.0 * lE + lSE));
+    float gradV = abs((lNW + 2.0 * lN + lNE) - (lSW + 2.0 * lS + lSE));
+    float gradD1 = abs((2.0 * lNW + lN + lW) - (2.0 * lSE + lS + lE));
+    float gradD2 = abs((2.0 * lNE + lN + lE) - (2.0 * lSW + lS + lW));
+
+    vec3 minColor = min(c, min(min(n, s), min(e, w)));
+    minColor = min(minColor, min(min(ne, nw), min(se, sw)));
+    vec3 maxColor = max(c, max(max(n, s), max(e, w)));
+    maxColor = max(maxColor, max(max(ne, nw), max(se, sw)));
+
+    float wH = 1.0 / (1.0 + gradH * 4.0);
+    float wV = 1.0 / (1.0 + gradV * 4.0);
+    float wDiag = 1.0 / (1.0 + (gradD1 + gradD2) * 2.0);
+
+    vec3 cardinalAvg = (n + s) * wH + (e + w) * wV;
+    float cardinalSum = 2.0 * (wH + wV);
+    vec3 diagonalAvg = (ne + nw + se + sw) * wDiag;
+    float diagonalSum = 4.0 * wDiag;
+
+    vec3 reconstructed = (c * 2.0 + cardinalAvg + diagonalAvg * 0.5) / (2.0 + cardinalSum + diagonalSum * 0.5);
+
+    vec3 amp = sqrt(clamp(min(minColor, 2.0 - maxColor) / max(maxColor, vec3(0.001)), 0.0, 1.0));
+    float peak = -mix(8.0, 4.0, clamp(sharpness, 0.0, 1.0));
+    vec3 wgt = amp / peak;
+    vec3 sharpened = ((n + s + e + w) * wgt + reconstructed) / (1.0 + 4.0 * wgt);
+
+    vec3 finalColor = clamp(sharpened, minColor, maxColor);
+    return mix(c, finalColor, clamp(sharpness * 1.5, 0.0, 1.0));
+}
 
 // Converte vetor de direção tridimensional (espaço do mundo/cubo) para face e coordenadas UV locais [-1, 1]
 // Faces: 0=Right (+X), 1=Left (-X), 2=Top (+Y), 3=Bottom (-Y), 4=Front (-Z), 5=Back (+Z)
@@ -138,7 +258,6 @@ vec4 GetFaceRectAndRotation(int face, int cbLayout, out int rotation) {
 }
 
 void main() {
-    videoCrop = vVideoCrop;
     int eye = vEye;
     if (vSwapEyes != 0) {
         eye = 1 - eye;
@@ -176,20 +295,18 @@ void main() {
         // OU: olho esquerdo = metade superior (0.0..0.5), olho direito = metade inferior (0.5..1.0)
         texUV.y = texUV.y * 0.5 + float(eye) * 0.5;
     }
-    texUV = CropVideoUv(texUV);
 
     vec3 color = (vSharpness <= 0.01 || vTexelSize.x <= 0.0 || vTexelSize.y <= 0.0)
-        ? SampleVideoTexel(texUV)
+        ? texture(videoTexture, texUV).rgb
         : ApplySGSR1(texUV, vSharpness, vTexelSize);
     if (vIsHdr != 0) {
-        color = TonemapHdrToSdr(color, vIsHdr, vHdrLuminance);
+        color = TonemapHdrToSdr(color, vIsHdr);
     }
     if (vColorTemperature < 0.0) {
-        // Night Mode: reduce blue light (~3000K)
+        // Night Mode: reduz luz azul (~3000K)
         color = ApplyColorTemperature(color, 3000.0);
     } else if (abs(vColorTemperature - 6500.0) > 1.0 && vColorTemperature > 1000.0) {
         color = ApplyColorTemperature(color, vColorTemperature);
     }
-    color = ApplyLut3D(color);
-    outColor = vec4(SrgbEotf(color), 1.0);
+    outColor = vec4(color, 1.0);
 }

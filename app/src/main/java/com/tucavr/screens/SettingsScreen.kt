@@ -12,9 +12,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import com.tucavr.BuildConfig
 import com.tucavr.FeatureFlags
-import com.tucavr.HdrLuminanceStore
 import com.tucavr.R
 import com.tucavr.UpscalingModeStore
 import com.tucavr.VRActivity
@@ -27,17 +25,13 @@ import com.tucavr.designsystem.VoidSegmentedSelector
 import com.tucavr.designsystem.VoidText
 import com.tucavr.designsystem.VoidTheme
 import com.tucavr.history.PlaybackResumePolicy
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
  * Tela de Configurações redesenhada em 3 colunas com Live Preview Rail e geometria dinâmica (Issue #100).
  *
- * - **Coluna 1 (Categorias, ~260 px):** Vídeo, Iluminação/Ambiente, Áudio, Legendas, Reprodução, Controles, Acessibilidade, Idioma, Rede, Avançado, Sobre.
+ * - **Coluna 1 (Categorias, ~260 px):** Vídeo, Iluminação/Ambiente, Áudio, Legendas, Reprodução, Interface/Controles, Avançado.
  * - **Coluna 2 (Opções da Categoria, ~940 px):** Opções interativas com switches e [VoidSegmentedSelector].
  * - **Coluna 3 (Live Preview & Telemetria, ~432 px via [ScreenHost.setContextContent]):** Explicação da categoria/opção e telemetria nativa ao vivo.
  */
@@ -46,36 +40,32 @@ class SettingsScreen(
     private val activity: VRActivity,
     private val host: ScreenHost,
     private val onBack: () -> Unit,
-    initialCategory: Category = Category.VIDEO,
 ) {
-    enum class Category(val titleRes: Int, val descRes: Int) {
+    enum class Category(val titleRes: Int, val descRes: Int, val titleText: String? = null, val descText: String? = null) {
+        SYNC(
+            R.string.settings_section_playback,
+            R.string.settings_upscaling_description,
+            titleText = "Sync & Storage",
+            descText = "Choose Streaming (default) or Preloaded playback mode, clear offline cache, or run audio sync calibration.",
+        ),
         VIDEO(R.string.settings_section_video, R.string.settings_upscaling_description),
         LIGHTING(R.string.settings_section_lighting, R.string.settings_environment_brightness_description),
         AUDIO(R.string.settings_section_audio, R.string.settings_spatial_audio_description),
-        SUBTITLES(R.string.settings_section_subtitles, R.string.settings_subtitles_auto_load_description),
-        PLAYBACK(R.string.settings_section_playback, R.string.settings_resume_policy_desc),
         CONTROLS(R.string.settings_section_controls, R.string.settings_panel_fov_desc),
-        ACCESSIBILITY(R.string.settings_section_accessibility, R.string.settings_accessibility_desc),
-        LANGUAGE(R.string.settings_section_language, R.string.settings_language_desc),
-        NETWORK(R.string.settings_section_network, R.string.settings_network_desc),
-        ADVANCED(R.string.settings_section_advanced, R.string.settings_debug_stats_description),
-        ABOUT(R.string.settings_section_about, R.string.settings_about_description),
     }
 
-    var selectedCategory = initialCategory
-        private set
-    private var scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var isShown = false
+    private var selectedCategory = Category.SYNC
     private lateinit var categoryViews: Map<Category, LinearLayout>
     private lateinit var optionsContainer: FrameLayout
 
     // Live preview rail views
-    private var standardContextRail: LinearLayout? = null
-    private var privacyContextRail: LinearLayout? = null
     private var previewDescriptionView: TextView? = null
     private var telemetryGpuView: TextView? = null
     private var telemetryThermalView: TextView? = null
     private var telemetryRefreshView: TextView? = null
+    private var liveAudioConsentCheckBox: CheckBox? = null
+    private var liveAudioPolicyStatusView: TextView? = null
+    private var liveAudioRequestButton: VoidButton? = null
 
     // Referências guardadas para áudio espacial
     private var screenLockedRow: View? = null
@@ -111,16 +101,12 @@ class SettingsScreen(
     }
 
     fun render() {
-        isShown = true
-        if (scope.coroutineContext[kotlinx.coroutines.Job]?.isActive != true) {
-            scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-        }
         val root = VoidPanelChrome.newRoot(context)
         root.addView(
             VoidPanelChrome.buildHeader(
                 context,
                 title = context.getString(R.string.settings_title),
-                onBack = onBack,
+                onBack = { handleExit() },
             ),
         )
 
@@ -135,21 +121,9 @@ class SettingsScreen(
                     )
             }
 
-        // Coluna 1: Categorias (~260 px, scrollável para acomodar todas as seções)
+        // Coluna 1: Categorias (~260 px)
         val colCategories = buildCategoriesColumn()
-        val categoriesScroller =
-            ScrollView(context).apply {
-                layoutParams =
-                    LinearLayout.LayoutParams(
-                        VoidTheme.dpToPx(context, 260f),
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    ).apply {
-                        marginEnd = VoidTheme.dpToPx(context, 16f)
-                    }
-                isFillViewport = true
-                addView(colCategories)
-            }
-        columnsLayout.addView(categoriesScroller)
+        columnsLayout.addView(colCategories)
 
         // Divisor vertical
         val divider =
@@ -188,16 +162,30 @@ class SettingsScreen(
         host.showScreen(root)
     }
 
-    /**
-     * Stops the live telemetry and clears the preview rail. VRPresentation calls it whenever it renders a screen other
-     * than Settings, as it does for the photo viewer; a no-op when Settings is not shown.
-     */
     fun cleanup() {
-        if (!isShown) return
-        isShown = false
-        scope.cancel()
         activity.statsTelemetryListeners.remove(telemetryListener)
+        liveAudioConsentCheckBox = null
+        liveAudioPolicyStatusView = null
+        liveAudioRequestButton = null
         host.resetContextContent()
+    }
+
+    fun refreshLiveAudioDebugControls() {
+        val policyReady = activity.hasLiveAudioStartClockPolicy()
+        liveAudioPolicyStatusView?.text =
+            context.getString(
+                if (policyReady) {
+                    R.string.settings_shared_audio_policy_ready
+                } else {
+                    R.string.settings_shared_audio_policy_missing
+                },
+            )
+        liveAudioRequestButton?.isEnabled = liveAudioConsentCheckBox?.isChecked == true && policyReady
+    }
+
+    private fun handleExit() {
+        cleanup()
+        onBack()
     }
 
     private fun buildCategoriesColumn(): LinearLayout {
@@ -205,10 +193,12 @@ class SettingsScreen(
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams =
-                    FrameLayout.LayoutParams(
+                    LinearLayout.LayoutParams(
+                        VoidTheme.dpToPx(context, 260f),
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    )
+                    ).apply {
+                        marginEnd = VoidTheme.dpToPx(context, 16f)
+                    }
             }
 
         val map = mutableMapOf<Category, LinearLayout>()
@@ -238,7 +228,7 @@ class SettingsScreen(
 
             val title =
                 TextView(context).apply {
-                    text = context.getString(cat.titleRes)
+                    text = cat.titleText ?: context.getString(cat.titleRes)
                     textSize = 15f
                     typeface = VoidTheme.typefaceBody
                     layoutParams =
@@ -294,27 +284,15 @@ class SettingsScreen(
         optionsContainer.addView(scroller)
 
         // Atualiza coluna 3 (Preview & Contexto)
-        val isAbout = (cat == Category.ABOUT)
-        standardContextRail?.visibility = if (isAbout) View.GONE else View.VISIBLE
-        privacyContextRail?.visibility = if (isAbout) View.VISIBLE else View.GONE
-        previewDescriptionView?.text = context.getString(cat.descRes)
+        previewDescriptionView?.text = cat.descText ?: context.getString(cat.descRes)
     }
 
     private fun setupLivePreviewRail() {
-        val railContainer =
-            FrameLayout(context).apply {
-                layoutParams =
-                    ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-            }
-
         val rail =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams =
-                    FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
@@ -325,7 +303,6 @@ class SettingsScreen(
                     VoidTheme.dpToPx(context, 20f),
                 )
             }
-        standardContextRail = rail
 
         // Título Live Preview
         val previewTitle =
@@ -338,7 +315,7 @@ class SettingsScreen(
         val descView =
             VoidText.body(
                 context,
-                context.getString(selectedCategory.descRes),
+                selectedCategory.descText ?: context.getString(selectedCategory.descRes),
                 sizeSp = 13f,
                 secondary = true,
             ).apply {
@@ -399,98 +376,12 @@ class SettingsScreen(
 
         rail.addView(telemetryCard)
 
-        val privacyRail = buildPrivacyContextRail()
-        privacyContextRail = privacyRail
-
-        railContainer.addView(rail)
-        railContainer.addView(privacyRail)
-        host.setContextContent(railContainer)
+        host.setContextContent(rail)
 
         // Registrar listener de telemetria
         activity.statsTelemetryListeners.remove(telemetryListener)
         activity.statsTelemetryListeners.add(telemetryListener)
     }
-
-    private fun buildPrivacyContextRail(): LinearLayout =
-        LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams =
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-            setPadding(
-                VoidTheme.dpToPx(context, 16f),
-                VoidTheme.dpToPx(context, 20f),
-                VoidTheme.dpToPx(context, 16f),
-                VoidTheme.dpToPx(context, 20f),
-            )
-            visibility = View.GONE
-
-            addView(
-                VoidText.mono(
-                    context,
-                    context.getString(R.string.settings_about_privacy_eyebrow),
-                    sizeSp = 13f,
-                    secondary = false,
-                ).apply {
-                    setTextColor(VoidTheme.colorAccent)
-                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 12f))
-                },
-            )
-
-            val buildMode =
-                context.getString(
-                    if (activity.isDebuggable) R.string.settings_about_build_debug else R.string.settings_about_build_release,
-                )
-            val versionBadge =
-                context.getString(
-                    R.string.settings_about_privacy_version_format,
-                    BuildConfig.VERSION_NAME,
-                    BuildConfig.VERSION_CODE,
-                    buildMode,
-                )
-
-            val card =
-                LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams =
-                        LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ).apply { bottomMargin = VoidTheme.dpToPx(context, 14f) }
-                    background =
-                        GradientDrawable().apply {
-                            setColor(VoidTheme.colorSurfaceAlt)
-                            cornerRadius = VoidTheme.dp(context, 12f)
-                        }
-                    setPadding(
-                        VoidTheme.dpToPx(context, 16f),
-                        VoidTheme.dpToPx(context, 16f),
-                        VoidTheme.dpToPx(context, 16f),
-                        VoidTheme.dpToPx(context, 16f),
-                    )
-
-                    addView(VoidText.title(context, context.getString(R.string.app_name), sizeSp = 28f))
-                    addView(
-                        VoidText.mono(context, versionBadge, sizeSp = 12f, secondary = false).apply {
-                            setTextColor(VoidTheme.colorAccent)
-                            setPadding(0, VoidTheme.dpToPx(context, 4f), 0, VoidTheme.dpToPx(context, 6f))
-                        },
-                    )
-                    addView(VoidText.body(context, context.getString(R.string.settings_about_privacy_headline), sizeSp = 15f))
-                }
-            addView(card)
-
-            addView(
-                VoidText.body(
-                    context,
-                    context.getString(R.string.settings_about_privacy_details),
-                    sizeSp = 14f,
-                    secondary = true,
-                ),
-            )
-        }
 
     private fun buildOptionsForCategory(cat: Category): LinearLayout {
         val content =
@@ -505,24 +396,27 @@ class SettingsScreen(
             }
 
         when (cat) {
+            Category.SYNC -> {
+                content.addView(buildSyncPlaybackModeRow())
+                content.addView(buildOfflineCacheRow())
+                content.addView(buildAudioCalibrationShortcutRow())
+            }
             Category.VIDEO -> {
                 content.addView(buildUpscalingRow())
                 content.addView(buildFoveationRow())
                 content.addView(
                     buildFlagRow(
-                        labelRes = R.string.settings_direct_video_layer_label,
-                        descriptionRes = R.string.settings_direct_video_layer_description,
-                        flag = FeatureFlags.Flag.DIRECT_VIDEO_LAYER,
-                        onChanged = { enabled -> activity.nativeSetDirectVideoLayerEnabled(enabled) },
+                        labelRes = R.string.settings_auto_refresh_label,
+                        descriptionRes = R.string.settings_auto_refresh_description,
+                        flag = FeatureFlags.Flag.AUTO_REFRESH_RATE,
+                        onChanged = { enabled -> activity.nativeSetAutoRefreshRate(enabled) },
                     ),
                 )
-                content.addView(buildLutRow())
             }
             Category.LIGHTING -> {
                 content.addView(buildEnvironmentBrightnessRow())
                 content.addView(buildScreenGlowRow())
                 content.addView(buildColorTemperatureRow())
-                content.addView(buildHdrLuminanceRow())
                 content.addView(
                     buildFlagRow(
                         labelRes = R.string.settings_night_mode_label,
@@ -545,6 +439,31 @@ class SettingsScreen(
                 }
             }
             Category.AUDIO -> {
+                content.addView(
+                    LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(0, 0, 0, VoidTheme.dpToPx(context, 16f))
+                        val muteBox =
+                            CheckBox(context).apply {
+                                text = "Mute headset during AVR playback"
+                                textSize = 18f
+                                setTextColor(VoidTheme.colorText)
+                                isChecked = activity.isLocalMuteDuringAvrEnabled()
+                                setOnCheckedChangeListener { _, checked ->
+                                    activity.setLocalMuteDuringAvrEnabled(checked)
+                                }
+                            }
+                        addView(muteBox)
+                        addView(
+                            VoidText.body(
+                                context,
+                                "Off by default: adjust headset loudness manually with the Quest volume buttons.",
+                                sizeSp = 14f,
+                                secondary = true,
+                            ),
+                        )
+                    },
+                )
                 content.addView(buildSpatialAudioModeRow())
                 content.addView(
                     buildFlagRow(
@@ -569,37 +488,7 @@ class SettingsScreen(
                     content.addView(row)
                 }
             }
-            Category.SUBTITLES -> {
-                content.addView(
-                    buildFlagRow(
-                        labelRes = R.string.settings_subtitles_auto_load_label,
-                        descriptionRes = R.string.settings_subtitles_auto_load_description,
-                        flag = FeatureFlags.Flag.AUTO_LOAD_SUBTITLES,
-                        onChanged = { /* flag persisted automatically */ },
-                    ),
-                )
-            }
-            Category.PLAYBACK -> {
-                content.addView(
-                    buildFlagRow(
-                        labelRes = R.string.settings_match_content_frame_rate_label,
-                        descriptionRes = R.string.settings_match_content_frame_rate_description,
-                        flag = FeatureFlags.Flag.MATCH_CONTENT_FRAME_RATE,
-                        onChanged = { enabled -> activity.nativeSetMatchContentFrameRate(enabled) },
-                    ),
-                )
-                content.addView(
-                    buildFlagRow(
-                        labelRes = R.string.settings_pause_on_exit_label,
-                        descriptionRes = R.string.settings_pause_on_exit_description,
-                        flag = FeatureFlags.Flag.PAUSE_ON_EXIT,
-                        onChanged = { enabled -> activity.nativeSetPauseOnExit(enabled) },
-                    ),
-                )
-                content.addView(buildResumePolicyRow())
-            }
             Category.CONTROLS -> {
-                content.addView(SettingsCategorySections.buildDominantHandRow(context, activity))
                 content.addView(buildPanelFovRow())
                 content.addView(buildPanelDistanceRow())
                 content.addView(
@@ -626,17 +515,6 @@ class SettingsScreen(
                         onChanged = { enabled -> activity.nativeSetHandTrackingEnabled(enabled) },
                     ),
                 )
-            }
-            Category.ACCESSIBILITY -> {
-                SettingsCategorySections.buildAccessibilityCategory(context, activity, content)
-            }
-            Category.LANGUAGE -> {
-                SettingsCategorySections.buildLanguageCategory(context, activity, content)
-            }
-            Category.NETWORK -> {
-                SettingsCategorySections.buildNetworkCategory(context, activity, scope, content)
-            }
-            Category.ADVANCED -> {
                 content.addView(
                     buildFlagRow(
                         labelRes = R.string.settings_debug_stats_label,
@@ -647,160 +525,142 @@ class SettingsScreen(
                         onChanged = { enabled -> activity.setDebugStatsEnabled(enabled) },
                     ),
                 )
-                content.addView(
-                    buildFlagRow(
-                        labelRes = R.string.settings_telemetry_export_label,
-                        descriptionRes = R.string.settings_telemetry_export_description,
-                        flag = FeatureFlags.Flag.DEBUG_STATS_EXPORT,
-                        onChanged = { activity.refreshNativeDebugStatsStream() },
-                    ),
-                )
-            }
-            Category.ABOUT -> {
-                buildAboutCategory(content)
             }
         }
 
         return content
     }
 
-    private fun buildAboutCategory(content: LinearLayout) {
-        val versionCard = buildAboutCard()
-        val versionHeader =
-            context.getString(
-                R.string.settings_about_version_format,
-                context.getString(R.string.app_name),
-                BuildConfig.VERSION_NAME,
-                BuildConfig.VERSION_CODE,
-            )
-        versionCard.addView(
-            VoidText.body(context, versionHeader, sizeSp = 18f).apply {
-                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
-            },
-        )
-        versionCard.addView(
-            VoidText.body(context, context.getString(R.string.settings_about_app_tagline), sizeSp = 13f, secondary = true),
-        )
-        content.addView(versionCard)
-
-        val licensesCard = buildAboutCard()
-        licensesCard.addView(
-            VoidText.body(context, context.getString(R.string.settings_about_licenses_title), sizeSp = 18f).apply {
-                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
-            },
-        )
-        licensesCard.addView(
-            VoidText.body(context, context.getString(R.string.settings_about_licenses_subtitle), sizeSp = 13f, secondary = true).apply {
-                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 10f))
-            },
-        )
-        val licenseEntries =
-            listOf(
-                R.string.settings_about_component_ffmpeg to R.string.settings_about_license_ffmpeg,
-                R.string.settings_about_component_meta_openxr to R.string.settings_about_license_meta_openxr,
-                R.string.settings_about_component_rust_crates to R.string.settings_about_license_rust,
-            )
-        licenseEntries.forEachIndexed { index, (componentRes, licenseRes) ->
-            licensesCard.addView(
-                buildAboutRow(
-                    label = context.getString(componentRes),
-                    value = context.getString(licenseRes),
-                    addBottomMargin = index < licenseEntries.lastIndex,
-                ),
-            )
-        }
-        content.addView(licensesCard)
-
-        val translatorsCard = buildAboutCard()
-        translatorsCard.addView(
-            VoidText.body(context, context.getString(R.string.settings_about_translators_title), sizeSp = 18f).apply {
-                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
-            },
-        )
-        translatorsCard.addView(
-            VoidText.body(context, context.getString(R.string.settings_about_translators_subtitle), sizeSp = 13f, secondary = true).apply {
-                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 10f))
-            },
-        )
-        val credits = TranslatorsParser.loadFromAssets(context.assets)
-        if (credits.isEmpty()) {
-            translatorsCard.addView(
-                VoidText.body(context, context.getString(R.string.settings_about_translators_empty), sizeSp = 14f, secondary = true),
-            )
-        } else {
-            credits.forEachIndexed { index, credit ->
-                val reviewer = credit.reviewedBy ?: context.getString(R.string.settings_about_review_pending)
-                translatorsCard.addView(
-                    buildAboutRow(
-                        label = credit.language,
-                        value = credit.translators,
-                        subline = context.getString(R.string.settings_about_reviewed_by_format, reviewer),
-                        addBottomMargin = index < credits.lastIndex,
-                    ),
-                )
-            }
-        }
-        content.addView(translatorsCard)
-        content.addView(SettingsCategorySections.buildRestoreDefaultsCard(context, activity))
-    }
-
-    private fun buildAboutCard(): LinearLayout = SettingsCategorySections.buildCard(context)
-
-    private fun buildAboutRow(
-        label: String,
-        value: String,
-        subline: String? = null,
-        addBottomMargin: Boolean = true,
-    ): LinearLayout =
+    private fun buildSyncPlaybackModeRow(): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams =
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    if (addBottomMargin) bottomMargin = VoidTheme.dpToPx(context, 8f)
-                }
-            background =
-                GradientDrawable().apply {
-                    setColor(VoidTheme.colorSurfaceAlt)
-                    cornerRadius = VoidTheme.dp(context, 10f)
-                }
-            setPadding(
-                VoidTheme.dpToPx(context, 16f),
-                VoidTheme.dpToPx(context, 10f),
-                VoidTheme.dpToPx(context, 16f),
-                VoidTheme.dpToPx(context, 10f),
-            )
+                ).apply { bottomMargin = VoidTheme.dpToPx(context, 20f) }
 
-            val topRow =
-                LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+            addView(
+                VoidText.title(context, "Default Playback Mode", sizeSp = 16f).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
+                },
+            )
+            addView(
+                VoidText.body(
+                    context,
+                    "Streaming starts instantly without downloading. Preloaded caches movies locally for Denon 5.1 AVR playback.",
+                    sizeSp = 13f,
+                    secondary = true,
+                ).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
+                },
+            )
+            addView(
+                VoidSegmentedSelector(
+                    context = context,
+                    options =
+                        listOf(
+                            SegmentOption(false, "Streaming (Default)"),
+                            SegmentOption(true, "Preloaded"),
+                        ),
+                    initialSelectedValue = activity.isSharedPreloadMode(),
+                    onOptionSelected = { preload -> activity.setSharedPreloadMode(preload) },
+                ),
+            )
+        }
+
+    private fun buildOfflineCacheRow(): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = VoidTheme.dpToPx(context, 20f) }
+
+            addView(
+                VoidText.title(context, "Offline Cache", sizeSp = 16f).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
+                },
+            )
+            val statusView =
+                VoidText.body(context, "", sizeSp = 13f, secondary = true).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
+                }
+            lateinit var emptyBtn: VoidButton
+            fun formatSize(bytes: Long): String {
+                val mb = bytes / (1024.0 * 1024.0)
+                return when {
+                    bytes <= 0L -> "0 MB"
+                    mb >= 1024.0 -> String.format(Locale.US, "%.2f GB", mb / 1024.0)
+                    mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
+                    else -> "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+                }
+            }
+            fun updateSummary() {
+                val (count, bytes) = activity.sharedPreloadCacheSummary()
+                statusView.text = if (count == 0) "Cache is empty." else "$count cached movie(s) · ${formatSize(bytes)}"
+                emptyBtn.isEnabled = count > 0
+            }
+            emptyBtn =
+                VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+                    text = "Empty Cache"
                     layoutParams =
                         LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
+                            VoidTheme.dpToPx(context, 48f),
                         )
-                    addView(
-                        VoidText.body(context, label, sizeSp = 16f).apply {
-                            layoutParams =
-                                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                                    marginEnd = VoidTheme.dpToPx(context, 12f)
-                                }
-                        },
-                    )
-                    addView(VoidText.mono(context, value, sizeSp = 13f, secondary = true))
+                    setOnClickListener {
+                        val (deleted, failed) = activity.clearSharedPreloadCache()
+                        updateSummary()
+                        statusView.text =
+                            when {
+                                failed > 0 -> "Cleared $deleted file(s); $failed currently in use."
+                                deleted > 0 -> "Cache emptied ($deleted file(s) removed)."
+                                else -> "Cache is already empty."
+                            }
+                    }
                 }
-            addView(topRow)
+            addView(statusView)
+            addView(emptyBtn)
+            updateSummary()
+        }
 
-            if (subline != null) {
-                addView(
-                    VoidText.mono(context, subline, sizeSp = 12f, secondary = true).apply {
-                        setPadding(0, VoidTheme.dpToPx(context, 4f), 0, 0)
-                    },
-                )
-            }
+    private fun buildAudioCalibrationShortcutRow(): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = VoidTheme.dpToPx(context, 20f) }
+
+            addView(
+                VoidText.title(context, "Audio Sync Calibration", sizeSp = 16f).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
+                },
+            )
+            addView(
+                VoidText.body(
+                    context,
+                    "Current headset delay: ${activity.nativeSyncCalibrationStep(0)} ms. Run Sound Sync Test to adjust manually or auto-calibrate with chirps.",
+                    sizeSp = 13f,
+                    secondary = true,
+                ).apply {
+                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
+                },
+            )
+            addView(
+                VoidButton(context, VoidButtonStyle.PRIMARY).apply {
+                    text = "Open Sound Sync Test"
+                    layoutParams =
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            VoidTheme.dpToPx(context, 48f),
+                        )
+                    setOnClickListener { activity.launchSoundSyncTest() }
+                },
+            )
         }
 
     private fun buildResumePolicyRow(): LinearLayout =
@@ -962,7 +822,7 @@ class SettingsScreen(
 
             if (actionButtonTextRes != null && onActionClicked != null) {
                 actionBtn =
-                    VoidButton(context, VoidButtonStyle.SECONDARY, isCompact = true).apply {
+                    VoidButton(context, VoidButtonStyle.SECONDARY).apply {
                         text = context.getString(actionButtonTextRes)
                         textSize = 13f
                         layoutParams =
@@ -1024,6 +884,114 @@ class SettingsScreen(
                 )
             addView(selector)
         }
+
+    private fun buildLiveAudioDebugRow(): LinearLayout {
+        val row =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = VoidTheme.dpToPx(context, 16f) }
+            }
+
+        row.addView(
+            VoidText.title(context, context.getString(R.string.settings_shared_audio_debug_title), sizeSp = 16f).apply {
+                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
+            },
+        )
+        row.addView(
+            VoidText.body(context, context.getString(R.string.settings_shared_audio_debug_description), sizeSp = 13f, secondary = true).apply {
+                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
+            },
+        )
+
+        val consent =
+            CheckBox(context).apply {
+                text = context.getString(R.string.settings_shared_audio_debug_consent)
+                textSize = 15f
+                setTextColor(VoidTheme.colorText)
+                isChecked = activity.isLiveAudioDebugConsentEnabled()
+            }
+        val policyStatus =
+            VoidText.body(
+                context,
+                context.getString(
+                    if (activity.hasLiveAudioStartClockPolicy()) {
+                        R.string.settings_shared_audio_policy_ready
+                    } else {
+                        R.string.settings_shared_audio_policy_missing
+                    },
+                ),
+                sizeSp = 13f,
+                secondary = true,
+            ).apply {
+                setPadding(VoidTheme.dpToPx(context, 4f), VoidTheme.dpToPx(context, 4f), 0, VoidTheme.dpToPx(context, 6f))
+            }
+        val requestButton = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = context.getString(R.string.settings_shared_audio_request_button)
+            textSize = 13f
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    VoidTheme.dpToPx(context, 48f),
+                ).apply { topMargin = VoidTheme.dpToPx(context, 8f) }
+        }
+
+        liveAudioConsentCheckBox = consent
+        liveAudioPolicyStatusView = policyStatus
+        liveAudioRequestButton = requestButton
+
+        var restoringConsent = false
+        consent.setOnCheckedChangeListener { _, enabled ->
+            if (restoringConsent) return@setOnCheckedChangeListener
+            if (!activity.setLiveAudioDebugConsent(enabled)) {
+                restoringConsent = true
+                consent.isChecked = !enabled
+                restoringConsent = false
+                android.widget.Toast.makeText(
+                    activity,
+                    R.string.settings_shared_audio_consent_save_failed,
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+            refreshLiveAudioDebugControls()
+        }
+
+        val importButton = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = context.getString(R.string.settings_shared_audio_policy_import_button)
+            textSize = 13f
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    VoidTheme.dpToPx(context, 48f),
+                )
+            setOnClickListener { activity.openLiveAudioClockPolicyPicker() }
+        }
+        requestButton.setOnClickListener {
+            if (activity.requestLiveAudioForNextSharedSession()) {
+                android.widget.Toast.makeText(
+                    activity,
+                    R.string.settings_shared_audio_request_queued,
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                android.widget.Toast.makeText(
+                    activity,
+                    R.string.settings_shared_audio_request_unavailable,
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
+        row.addView(consent)
+        row.addView(policyStatus)
+        row.addView(importButton)
+        row.addView(requestButton)
+        refreshLiveAudioDebugControls()
+        return row
+    }
 
     private fun buildUpscalingRow(): LinearLayout =
         LinearLayout(context).apply {
@@ -1111,88 +1079,10 @@ class SettingsScreen(
                     onOptionSelected = { mode ->
                         FeatureFlags.setFoveatedRenderingMode(context, mode)
                         activity.nativeSetFoveationMode(mode)
+                        activity.nativeSetFoveationEnabled(mode != 0)
                     },
                 )
             addView(selector)
-        }
-
-    private fun buildLutRow(): LinearLayout =
-        LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams =
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = VoidTheme.dpToPx(context, 16f) }
-
-            addView(
-                VoidText.title(context, context.getString(R.string.settings_lut_label), sizeSp = 16f).apply {
-                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
-                },
-            )
-
-            addView(
-                VoidText.body(context, context.getString(R.string.settings_lut_description), sizeSp = 13f, secondary = true).apply {
-                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
-                },
-            )
-
-            val activeTitle = activity.lutStore.getActiveTitle() ?: context.getString(R.string.settings_lut_none)
-            val currentLutText =
-                VoidText.body(context, activeTitle, sizeSp = 14f, secondary = !activity.lutStore.hasActiveLut()).apply {
-                    setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
-                }
-            addView(currentLutText)
-
-            val buttonRow =
-                LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams =
-                        LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                        )
-
-                    val loadBtn =
-                        VoidButton(context, VoidButtonStyle.SECONDARY, isCompact = true).apply {
-                            text = context.getString(R.string.settings_lut_load_button)
-                            textSize = 13f
-                            layoutParams =
-                                LinearLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    VoidTheme.dpToPx(context, 48f),
-                                ).apply {
-                                    rightMargin = VoidTheme.dpToPx(context, 8f)
-                                }
-                            setOnClickListener {
-                                activity.openLutFilePicker()
-                            }
-                        }
-                    addView(loadBtn)
-
-                    val clearBtn =
-                        VoidButton(context, VoidButtonStyle.SECONDARY, isCompact = true).apply {
-                            text = context.getString(R.string.settings_lut_clear_button)
-                            textSize = 13f
-                            layoutParams =
-                                LinearLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                                    VoidTheme.dpToPx(context, 48f),
-                                )
-                            visibility = if (activity.lutStore.hasActiveLut()) View.VISIBLE else View.GONE
-                            setOnClickListener {
-                                activity.clearLut()
-                            }
-                        }
-                    addView(clearBtn)
-
-                    activity.onLutChanged = {
-                        val title = activity.lutStore.getActiveTitle() ?: context.getString(R.string.settings_lut_none)
-                        currentLutText.text = title
-                        clearBtn.visibility = if (activity.lutStore.hasActiveLut()) View.VISIBLE else View.GONE
-                    }
-                }
-            addView(buttonRow)
         }
 
     private fun buildEnvironmentBrightnessRow(): LinearLayout =
@@ -1391,88 +1281,6 @@ class SettingsScreen(
                                 if (fromUser) {
                                     FeatureFlags.setColorTemperature(context, kelvin)
                                     activity.nativeSetColorTemperature(kelvin)
-                                }
-                            }
-
-                            override fun onStartTrackingTouch(sb: SeekBar?) {}
-
-                            override fun onStopTrackingTouch(sb: SeekBar?) {}
-                        },
-                    )
-                }
-            addView(seekBar)
-        }
-
-    private fun buildHdrLuminanceRow(): LinearLayout =
-        LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams =
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = VoidTheme.dpToPx(context, 16f) }
-
-            val store = HdrLuminanceStore(context)
-            val luminanceStep = 0.05f
-            val maxProgress = ((HdrLuminanceStore.MAX - HdrLuminanceStore.MIN) / luminanceStep).roundToInt()
-            val current = store.get()
-            val percentText = { luminance: Float ->
-                context.getString(R.string.settings_hdr_luminance_percent, (luminance * 100f).roundToInt())
-            }
-
-            val headerRow =
-                LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams =
-                        LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                        )
-                }
-
-            val titleView =
-                VoidText.title(context, context.getString(R.string.settings_hdr_luminance_label), sizeSp = 16f).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-            val valueView = VoidText.body(context, percentText(current), sizeSp = 14f, secondary = true)
-            headerRow.addView(titleView)
-            headerRow.addView(valueView)
-            addView(headerRow)
-
-            addView(
-                VoidText.body(
-                    context,
-                    context.getString(R.string.settings_hdr_luminance_description),
-                    sizeSp = 13f,
-                    secondary = true,
-                ).apply {
-                    setPadding(0, VoidTheme.dpToPx(context, 2f), 0, VoidTheme.dpToPx(context, 4f))
-                },
-            )
-
-            val seekBar =
-                SeekBar(context).apply {
-                    max = maxProgress
-                    progress = ((current - HdrLuminanceStore.MIN) / luminanceStep).roundToInt().coerceIn(0, maxProgress)
-                    layoutParams =
-                        LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            VoidTheme.dpToPx(context, 44f),
-                        )
-                    progressTintList = ColorStateList.valueOf(VoidTheme.colorAccent)
-                    thumbTintList = ColorStateList.valueOf(VoidTheme.colorAccent)
-                    setOnSeekBarChangeListener(
-                        object : SeekBar.OnSeekBarChangeListener {
-                            override fun onProgressChanged(
-                                sb: SeekBar?,
-                                prog: Int,
-                                fromUser: Boolean,
-                            ) {
-                                val luminance = HdrLuminanceStore.MIN + prog * luminanceStep
-                                valueView.text = percentText(luminance)
-                                if (fromUser) {
-                                    store.set(luminance)
-                                    activity.nativeSetHdrLuminance(luminance)
                                 }
                             }
 

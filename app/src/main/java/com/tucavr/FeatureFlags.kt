@@ -1,7 +1,6 @@
 package com.tucavr
 
 import android.content.Context
-import android.content.SharedPreferences
 
 /**
  * Feature flags simples via `SharedPreferences` (mesmo padrao de
@@ -18,8 +17,11 @@ object FeatureFlags {
         // perceptiveis ao arrastar o seekbar (ver VRControlsPresentation).
         SCRUB_PREVIEW("scrub_preview", defaultEnabled = false),
 
-        // Phase 0.4 T5: fixed foveated rendering (XR_FB_foveation, Vulkan only, see ApplyFoveation).
-        // Off: it has no effect on Vulkan yet (#232, HARDWARE-VALIDATION-CHECKLIST.md Block 1).
+        AUTO_REFRESH_RATE("auto_refresh_rate", defaultEnabled = true),
+
+        // Fase 0.4 T5: Foveated Rendering fixo (XR_FB_foveation, so caminho
+        // Vulkan — ver vr_player_app_vulkan.cpp::ApplyFoveation). Desligado
+        // por padrao: nunca validado em headset real ate agora.
         FOVEATED_RENDERING("foveated_rendering", defaultEnabled = false),
 
         // Fase 0.3 Seção 3/4: Áudio Espacial 3D (HRTF Binaural para 5.1/7.1 e Ambisonics).
@@ -55,8 +57,10 @@ object FeatureFlags {
         // Chroma Key: recorte de fundo (verde/azul) para vídeos 3D/2D em Passthrough
         CHROMA_KEY("chroma_key", defaultEnabled = false),
 
-        // Ambient mode: light halo behind the screen from the frame colour (Vulkan only, see vr_player_input_vulkan.h).
-        // Off: cost passed, but colour latency and flicker are unchecked (#233, HARDWARE-VALIDATION-CHECKLIST.md Block 4).
+        // Modo Ambiente: halo de luz atrás da tela derivado da cor
+        // do frame (bias lighting), só ambiente Void, só caminho Vulkan — ver
+        // vr_player_app_vulkan.cpp::shouldDrawAmbientHalo. Desligado por padrão:
+        // nunca validado em headset real até agora.
         AMBIENT_MODE("ambient_mode", defaultEnabled = false),
 
         // RF-ENV-007: Modo Noturno (aquecimento ~3000K para redução de luz azul)
@@ -70,13 +74,6 @@ object FeatureFlags {
 
         // Vibração háptica no hover ao apontar controles (Issue #100)
         HOVER_HAPTICS("hover_haptics", defaultEnabled = true),
-
-        // Match display refresh rate to content frame rate (Issue #174)
-        MATCH_CONTENT_FRAME_RATE("match_content_frame_rate", defaultEnabled = true),
-
-        // Flat 2D/SBS/OU video as its own compositor layer instead of the eye buffer (Vulkan only).
-        // On: unvalidated on a headset, so the setting stays available for A/B comparison.
-        DIRECT_VIDEO_LAYER("direct_video_layer", defaultEnabled = true),
     }
 
     /** Chave usada para persistir o brilho do ambiente 3D/Skybox (0.0f a 1.0f). Padrão: 1.0f (100%). */
@@ -464,49 +461,4 @@ object FeatureFlags {
             .putString(KEY_PLAYBACK_RESUME_POLICY, policy.name)
             .apply()
     }
-
-    enum class DominantHandMode(val id: Int) {
-        AUTO(0),
-        RIGHT(1),
-        LEFT(2),
-        ;
-
-        companion object {
-            fun fromId(id: Int): DominantHandMode = entries.firstOrNull { it.id == id } ?: AUTO
-        }
-    }
-
-    const val KEY_DOMINANT_HAND_MODE = "dominant_hand_mode"
-
-    fun getDominantHandMode(prefs: SharedPreferences): DominantHandMode =
-        DominantHandMode.fromId(prefs.getInt(KEY_DOMINANT_HAND_MODE, DominantHandMode.AUTO.id))
-
-    fun getDominantHandMode(context: Context): DominantHandMode =
-        getDominantHandMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
-
-    fun setDominantHandMode(
-        prefs: SharedPreferences,
-        mode: DominantHandMode,
-    ) {
-        prefs.edit().putInt(KEY_DOMINANT_HAND_MODE, mode.id).apply()
-    }
-
-    fun setDominantHandMode(
-        context: Context,
-        mode: DominantHandMode,
-    ) {
-        setDominantHandMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
-    }
-
-    /** Restores all FeatureFlags preferences to their built-in defaults. */
-    fun resetAll(prefs: SharedPreferences) {
-        prefs.edit().clear().apply()
-    }
-
-    /** Restores all FeatureFlags preferences to their built-in defaults. */
-    fun resetAll(context: Context) {
-        resetAll(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
-    }
-
-    fun sharedPreferences(context: Context): SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 }

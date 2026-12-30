@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "indexing": "zero-based; frame and sample timestamps refer to their start",
+  "video": {"fps_num": 60, "fps_den": 1, "width": 320, "height": 180, "frame_count": 300, "flash_length_frames": 1, "layout": "2D mono"},
+  "audio": {"sample_rate": 48000, "channels": 2, "format": "s16le", "sample_frames": 240000, "pulse_length_samples": 480, "peak_abs_sample": 1024, "waveform": "integer 1 kHz triangle with 48-sample linear attack/release; first sample is 1", "channel_layout": "identical left and right"},
+  "events": [
+    {"frame": 60, "sample": 48000, "time_seconds": 1},
+    {"frame": 120, "sample": 96000, "time_seconds": 2},
+    {"frame": 180, "sample": 144000, "time_seconds": 3},
+    {"frame": 240, "sample": 192000, "time_seconds": 4}
+  ]
+}

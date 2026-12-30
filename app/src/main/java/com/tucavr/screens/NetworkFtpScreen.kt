@@ -30,7 +30,6 @@ import com.tucavr.filebrowser.MediaEntry
 import com.tucavr.filebrowser.MediaFilterEngine
 import com.tucavr.filebrowser.MediaMetadataReader
 import com.tucavr.filebrowser.MediaTypeFilter
-import com.tucavr.filebrowser.NativeCancellation
 import com.tucavr.filebrowser.NetworkDirectoryLoader
 import com.tucavr.filebrowser.NetworkDirectoryState
 import com.tucavr.filebrowser.NetworkThumbnailGenerator
@@ -41,7 +40,6 @@ import com.tucavr.navigation.Destination
 import com.tucavr.navigation.PlaybackSource
 import com.tucavr.network.FtpCredentialStore
 import com.tucavr.network.FtpServer
-import com.tucavr.network.NetworkError
 import com.tucavr.screens.adapters.FileAdapter
 import com.tucavr.screens.components.MediaBrowserToolbar
 import kotlinx.coroutines.CoroutineScope
@@ -68,7 +66,7 @@ class NetworkFtpScreen(
     var browsePath: String = ""
 
     private val directoryLoader = NetworkDirectoryLoader(scope)
-    private val folderConfigStore = FolderConfigStore.getInstance(context)
+    private val folderConfigStore = FolderConfigStore(context)
     private var adapter: FileAdapter? = null
     private var recyclerView: RecyclerView? = null
     private var rootLayout: LinearLayout? = null
@@ -216,7 +214,7 @@ class NetworkFtpScreen(
                             statusText.text =
                                 context.getString(
                                     R.string.network_ftp_form_status_error_format,
-                                    NetworkError.userMessage(context, result),
+                                    result.removePrefix("ERROR:"),
                                 )
                         } else {
                             statusText.text = context.getString(R.string.network_ftp_form_status_connected)
@@ -498,11 +496,7 @@ class NetworkFtpScreen(
     ) {
         directoryLoader.loadDirectory(
             forceRefresh = forceRefresh,
-            historyBatchFor = { entries ->
-                activity.historyTracker.findExistingForMediaEntries(entries) { entry ->
-                    PlaybackSource.Ftp(server, entry.path, entry.sizeBytes)
-                }
-            },
+            historyFor = { entry -> activity.historyTracker.findExisting(PlaybackSource.Ftp(server, entry.path, entry.sizeBytes)) },
             path = browsePath,
             fetchRaw = {
                 activity.nativeFtpListDirectory(
@@ -519,18 +513,7 @@ class NetworkFtpScreen(
                     sourceKind = "ftp",
                     folderKeyFor = { entry -> CacheKeys.forFolder("ftp", server.host, server.port, null, entry.path) },
                     scanFnFor = { entry ->
-                        {
-                            NativeCancellation.run(activity::nativeCancelFolderScan) { cancelToken ->
-                                activity.nativeFtpScanFolderHasMedia(
-                                    server.host,
-                                    server.port,
-                                    server.username,
-                                    server.password,
-                                    entry.path,
-                                    cancelToken,
-                                )
-                            }
-                        }
+                        { activity.nativeFtpScanFolderHasMedia(server.host, server.port, server.username, server.password, entry.path) }
                     },
                 ),
             onStateChange = { state ->
@@ -546,7 +529,7 @@ class NetworkFtpScreen(
             }
             is NetworkDirectoryState.Error -> {
                 cachedRawEntries = emptyList()
-                val msg = context.getString(R.string.network_ftp_form_status_error_format, NetworkError.userMessage(context, state.message))
+                val msg = context.getString(R.string.network_ftp_form_status_error_format, state.message)
                 countLabel?.text = msg
                 emptyLabel?.text = msg
                 clearFiltersButton?.visibility = View.GONE

@@ -19,6 +19,12 @@ enum class FeedbackKind : uint32_t {
     SeekBackward = 4,
 };
 
+// Pause is a playback state, not an over-video indicator. Preserve the wire
+// value while suppressing its shape in both rendering backends.
+constexpr FeedbackKind VisibleFeedbackKind(FeedbackKind kind) {
+    return kind == FeedbackKind::Pause ? FeedbackKind::None : kind;
+}
+
 // Tempo em alpha cheio antes de comecar a sumir. O fade em si reusa
 // kUiFadeDuration (0.35s) dos paineis, pelo mesmo MoveTowards por frame.
 constexpr float kFeedbackHoldSeconds = 0.6f;

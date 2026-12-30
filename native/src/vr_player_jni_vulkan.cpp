@@ -9,7 +9,6 @@
 // entre os dois caminhos (Estágio 6: dois caminhos em paralelo).
 
 #include <jni.h>
-#include <android/bitmap.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <vector>
@@ -17,11 +16,8 @@
 #include "debug_stats.h"
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
 #include "vr_player_ambient.h"
-#include "color_grading.h"
-#include "dominant_hand.h"
 
 extern std::string g_sessionId;
 extern std::mutex g_sessionIdMutex;
@@ -36,11 +32,6 @@ static inline std::string get_current_session_id_vk() {
     __android_log_print(ANDROID_LOG_INFO, "VRPlayerJNI_VK", "[s:%s] " fmt, _sId.c_str(), ##__VA_ARGS__); \
 } while (0)
 
-#define LOGW(fmt, ...) do { \
-    std::string _sId = get_current_session_id_vk(); \
-    __android_log_print(ANDROID_LOG_WARN, "VRPlayerJNI_VK", "[s:%s] " fmt, _sId.c_str(), ##__VA_ARGS__); \
-} while (0)
-
 #define LOGE(fmt, ...) do { \
     std::string _sId = get_current_session_id_vk(); \
     __android_log_print(ANDROID_LOG_ERROR, "VRPlayerJNI_VK", "[s:%s] " fmt, _sId.c_str(), ##__VA_ARGS__); \
@@ -50,21 +41,38 @@ static inline std::string get_current_session_id_vk() {
 extern "C" {
     extern void set_session_id(const char* session_id);
     extern void start_video_playback(const char* path, float startTimeSec);
+    extern int64_t start_video_playback_paused(const char* path);
+    extern int64_t start_video_playback_silent(const char* path);
+    extern int32_t paused_open_status(int64_t request);
+    extern void pause_preloaded(int64_t request);
+    extern void authorize_preloaded(int64_t request);
+    extern int32_t schedule_preloaded_playback(int64_t request, int64_t deadline_monotonic_ns, double target_position_sec);
+    extern int32_t preloaded_playback_start_status(int64_t request);
     extern void stop_video_playback();
+    extern int32_t encoded_audio_export_status();
     extern void toggle_play_pause();
     extern void seek_video_playback(float position_seconds);
     extern void set_video_volume(float volume);
     extern void set_playback_speed(float speed);
+    extern int32_t sync_apply_state(const char* path, double position, int32_t playing, int32_t allow_seek);
+    extern int32_t sync_apply_preloaded_state(const char*, double, int32_t, int32_t, int64_t);
+    extern int32_t sync_barrier_seek(const char*, double, int64_t);
+    extern double sync_barrier_landing(const char*, int64_t);
+    extern int32_t sync_barrier_landing_status(const char*, int64_t);
+    extern int sync_diagnostics_start(const char* path);
+    extern void sync_diagnostics_path(int32_t code, int32_t value);
+    extern int32_t sync_calibration_step(int32_t direction);
+    extern int32_t sync_calibration_set(int32_t offset_ms);
+    extern void set_local_mute_during_avr(int32_t enabled);
+    extern void set_auto_calib_mode(int32_t mode);
     extern void cycle_audio_track();
     extern uint32_t cycle_3d_mode();
     extern uint32_t get_3d_mode();
     extern void set_3d_mode(uint32_t mode);
     extern void set_screen_mode_override(int32_t mode);
+    extern int32_t detect_filename_screen_mode(const char* name);
     extern uint32_t toggle_swap_eyes();
     extern uint32_t get_swap_eyes();
-    extern uint32_t toggle_mono_view();
-    extern uint32_t get_mono_view();
-    extern void set_fisheye_fov(int fov);
     extern void set_keyboard_active(int active);
     // Fase 0.4 T5: Foveated Rendering (implementacao real em
     // vr_player_app_vulkan.cpp, ver ApplyFoveation).
@@ -96,7 +104,6 @@ extern "C" {
     // Upscaling de vídeo (Vulkan-only, MQSR & SGSR1)
     extern void set_upscaling_mode(uint32_t mode);
     extern uint32_t get_upscaling_mode();
-    extern void set_match_content_frame_rate(uint32_t enabled);
     // Fase 0.2 T14: Monitoramento Térmico (RNF-PERF-006).
     extern void set_thermal_level(uint32_t level);
     extern uint32_t get_thermal_level();
@@ -104,7 +111,6 @@ extern "C" {
     // aparelho, pra escalar o teto do buffer profundo pausado por dispositivo
     // em vez de um numero fixo cravado pro Quest 3.
     extern void set_device_total_memory_bytes(uint64_t bytes);
-    extern void set_video_decoders(const char* list);
     extern void set_spatial_audio_mode(uint32_t mode);
     extern uint32_t get_spatial_audio_mode();
     extern void set_spatial_audio_head_tracking(uint32_t enabled);
@@ -121,11 +127,9 @@ extern "C" {
     extern uint32_t load_external_subtitle(const char* path);
     extern uint32_t get_subtitle_track_count();
     extern char* get_subtitle_track_info_wire();
-    extern char* get_audio_track_info_wire();
     extern uint32_t get_active_subtitle_text(char* out_buf, size_t max_len);
     extern void set_preferred_subtitle_language(const char* lang); // T7.6
     extern char* take_last_playback_error();
-    extern void request_audio_reopen();
     extern void free_rust_string(char* s);
     extern char* probe_http_url(const char* url);
     // Download Offline (Fase 0.4 Seção 4)
@@ -148,16 +152,14 @@ extern "C" {
     // rust/bridge/src/lib.rs::smb_scan_folder_has_media.
     extern char* smb_scan_folder_has_media(const char* host, int32_t port, const char* username,
                                             const char* password, const char* domain,
-                                            const char* share, const char* path,
-                                            uint64_t cancel_token);
+                                            const char* share, const char* path);
     // FTP
     extern void start_ftp_playback(const char* host, int32_t port, const char* path,
                                     const char* username, const char* password, float startTimeSec);
     extern char* ftp_list_directory(const char* host, int32_t port, const char* username,
                                      const char* password, const char* path);
     extern char* ftp_scan_folder_has_media(const char* host, int32_t port, const char* username,
-                                            const char* password, const char* path,
-                                            uint64_t cancel_token);
+                                            const char* password, const char* path);
     // SFTP
     extern void start_sftp_playback(const char* host, int32_t port, const char* path,
                                      const char* username, const char* password,
@@ -168,13 +170,10 @@ extern "C" {
                                       const char* expected_fingerprint, const char* path);
     extern char* sftp_scan_folder_has_media(const char* host, int32_t port, const char* username,
                                              const char* password, const char* private_key,
-                                             const char* expected_fingerprint, const char* path,
-                                             uint64_t cancel_token);
+                                             const char* expected_fingerprint, const char* path);
     extern char* sftp_probe_host_key(const char* host, int32_t port);
     extern void smb_close_pooled_sessions(const char* host, int32_t port);
     extern void sftp_close_pooled_sessions(const char* host, int32_t port);
-    extern void ftp_close_pooled_sessions(const char* host, int32_t port);
-    extern void nfs_close_pooled_sessions(const char* host, int32_t port);
     // NFS
     extern void start_nfs_playback(const char* host, int32_t port, const char* export_path,
                                     const char* file_path, int32_t version, float startTimeSec);
@@ -182,8 +181,7 @@ extern "C" {
                                      const char* dir_path, int32_t version);
     extern char* nfs_list_exports(const char* host, int32_t port);
     extern char* nfs_scan_folder_has_media(const char* host, int32_t port, const char* export_path,
-                                            const char* dir_path, int32_t version,
-                                            uint64_t cancel_token);
+                                            const char* dir_path, int32_t version);
     // WebDAV
     extern void start_webdav_playback(const char* host, int32_t port, const char* base_path,
                                       const char* file_path, const char* username,
@@ -196,8 +194,7 @@ extern "C" {
     extern char* webdav_scan_folder_has_media(const char* host, int32_t port, const char* base_path,
                                                const char* dir_path, const char* username,
                                                const char* password, int32_t use_https,
-                                               int32_t accept_invalid_certs,
-                                               uint64_t cancel_token);
+                                               int32_t accept_invalid_certs);
     // Descoberta Automática (mDNS + SSDP)
     extern char* discovery_scan_network(uint32_t timeout_ms);
     // DLNA
@@ -229,7 +226,6 @@ extern "C" {
                                              uint32_t* out_width, uint32_t* out_height, size_t* out_len);
     extern void thumbnail_session_close(uint64_t handle);
     extern void cancel_thumbnail_generation(uint64_t cancel_token);
-    extern void cancel_folder_scan(uint64_t cancel_token);
     extern void free_rust_thumbnail_buffer(uint8_t* ptr, size_t len);
     // Preview de arrasto no seekbar (T-seek-ux) — mesmo contrato de
     // vr_player_app.cpp: trilha de thumbnails em vez de 1 so, ver
@@ -268,7 +264,6 @@ extern "C" {
                                        const char* password, int32_t use_https,
                                        int32_t accept_invalid_certs);
     extern void set_desired_audio_track(uint32_t ordinal);
-    extern void set_network_connect_timeout_secs(uint32_t secs);
 }
 
 // Captura de frame no caminho Vulkan (coordenada com loop de render em vr_player_app_vulkan.cpp).
@@ -354,16 +349,10 @@ extern std::vector<uint8_t> g_scrubOverlayRgba;
 extern uint32_t g_scrubOverlayWidth;
 extern uint32_t g_scrubOverlayHeight;
 extern std::mutex g_scrubOverlayMutex;
-extern std::atomic<uint64_t> g_textSubtitleSeq;
-extern std::atomic<bool> g_textSubtitleDirty;
-extern std::vector<uint8_t> g_textSubtitleRgba;
-extern uint32_t g_textSubtitleWidth;
-extern uint32_t g_textSubtitleHeight;
-extern uint64_t g_textSubtitleReadySeq;
-extern std::mutex g_textSubtitleMutex;
 extern std::atomic<bool> g_requestUiPanelVisible;
 extern std::atomic<bool> g_requestUiPanelHidden;
 extern std::atomic<bool> g_requestControlsPanelVisible;
+extern std::atomic<bool> g_silentPreloadOpen;
 extern std::atomic<bool> g_stopVideoRequested;
 extern std::atomic<bool> g_newVideoSessionRequested;
 extern std::atomic<bool> g_modalPanelActive;
@@ -376,7 +365,6 @@ extern std::atomic<float> g_uiCylinderRadius;
 extern std::atomic<float> g_uiCylinderCentralAngle;
 extern std::atomic<bool> g_byButtonAsBack;
 extern std::atomic<bool> g_hoverHapticsEnabled;
-extern std::atomic<bool> g_directVideoLayerEnabled;
 
 // Fase 0.3 Seção 8: Fotos 360° e 3D estéreo (T8.3, T8.4)
 extern std::atomic<bool> g_photoDirty;
@@ -390,60 +378,28 @@ extern std::atomic<float> g_photoPanX;
 extern std::atomic<float> g_photoPanY;
 extern std::mutex g_photoMutex;
 
-// Reads the Bitmap's pixels in place, so the image is copied once (into g_photoRgba) instead of first into a
-// Java-heap byte[] that an 8192x8192 still (256 MiB) would not fit in. Returns false when the photo was not taken.
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeLoadPhotoBitmap(JNIEnv* env, jobject, jobject bitmap, jint screenMode) {
-    AndroidBitmapInfo info{};
-    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        LOGE("nativeLoadPhotoBitmap: AndroidBitmap_getInfo failed");
-        return JNI_FALSE;
-    }
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || (info.flags & ANDROID_BITMAP_FLAGS_IS_HARDWARE) != 0 ||
-        info.width == 0 || info.height == 0 || info.stride < info.width * 4) {
-        LOGE("nativeLoadPhotoBitmap: unsupported bitmap %ux%u format=%d flags=0x%x stride=%u",
-             info.width, info.height, info.format, info.flags, info.stride);
-        return JNI_FALSE;
-    }
-    const size_t rowBytes = static_cast<size_t>(info.width) * 4;
-    std::vector<uint8_t> buf(rowBytes * info.height);
-    void* pixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        LOGE("nativeLoadPhotoBitmap: AndroidBitmap_lockPixels failed");
-        return JNI_FALSE;
-    }
-    if (pixels == nullptr) {
-        AndroidBitmap_unlockPixels(env, bitmap);
-        LOGE("nativeLoadPhotoBitmap: AndroidBitmap_lockPixels returned no pixels");
-        return JNI_FALSE;
-    }
-    const auto* src = static_cast<const uint8_t*>(pixels);
-    if (info.stride == rowBytes) {
-        std::memcpy(buf.data(), src, buf.size());
-    } else {
-        for (uint32_t y = 0; y < info.height; ++y) {
-            std::memcpy(buf.data() + y * rowBytes, src + static_cast<size_t>(y) * info.stride, rowBytes);
-        }
-    }
-    AndroidBitmap_unlockPixels(env, bitmap);
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeLoadPhoto(JNIEnv* env, jobject, jbyteArray rgba, jint width, jint height, jint screenMode) {
+    jsize len = env->GetArrayLength(rgba);
+    std::vector<uint8_t> buf(static_cast<size_t>(len));
+    env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(buf.data()));
     {
         std::lock_guard<std::mutex> lock(g_photoMutex);
         g_photoRgba = std::move(buf);
-        g_photoWidth = info.width;
-        g_photoHeight = info.height;
+        g_photoWidth = static_cast<uint32_t>(width);
+        g_photoHeight = static_cast<uint32_t>(height);
         g_photoScreenMode = static_cast<uint32_t>(screenMode);
     }
     g_photoActive.store(true);
     g_photoDirty.store(true);
-    LOGI("nativeLoadPhotoBitmap: photo %ux%u loaded, screenMode=%d", info.width, info.height, screenMode);
-    return JNI_TRUE;
+    LOGI("nativeLoadPhoto: foto %dx%d carregada, screenMode=%d, %d bytes", width, height, screenMode, (int)len);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeClearPhoto(JNIEnv*, jobject) {
     {
         std::lock_guard<std::mutex> lock(g_photoMutex);
-        std::vector<uint8_t>().swap(g_photoRgba);  // clear() would keep the still's capacity (256 MiB at 8K)
+        g_photoRgba.clear();
         g_photoWidth = 0;
         g_photoHeight = 0;
         g_photoScreenMode = 0;
@@ -451,44 +407,6 @@ Java_com_tucavr_VRActivity_nativeClearPhoto(JNIEnv*, jobject) {
     g_photoActive.store(false);
     g_photoDirty.store(true);
     LOGI("nativeClearPhoto: foto descarregada");
-}
-
-extern "C" {
-__attribute__((weak)) int32_t load_video_lut_cube(const uint8_t* data, size_t len);
-__attribute__((weak)) void clear_video_lut();
-__attribute__((weak)) uint64_t get_video_lut_generation();
-__attribute__((weak)) int32_t copy_video_lut_rgba8(uint8_t* out_buf, size_t capacity, uint32_t* out_size);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeLoadVideoLut(JNIEnv* env, jobject, jbyteArray data) {
-    if (data == nullptr) {
-        return JNI_FALSE;
-    }
-    jsize len = env->GetArrayLength(data);
-    if (len <= 0) {
-        return JNI_FALSE;
-    }
-    std::vector<uint8_t> buf(static_cast<size_t>(len));
-    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf.data()));
-
-    if (load_video_lut_cube != nullptr) {
-        int32_t res = load_video_lut_cube(buf.data(), buf.size());
-        LOGI("nativeLoadVideoLut: %d bytes, resultado=%d", (int)len, (int)res);
-        return (res > 0) ? JNI_TRUE : JNI_FALSE;
-    }
-    LOGW("nativeLoadVideoLut: load_video_lut_cube nao disponivel");
-    return JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeClearVideoLut(JNIEnv*, jobject) {
-    if (clear_video_lut != nullptr) {
-        clear_video_lut();
-        LOGI("nativeClearVideoLut: LUT limpa");
-    } else {
-        LOGW("nativeClearVideoLut: clear_video_lut nao disponivel");
-    }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -515,6 +433,7 @@ Java_com_tucavr_VRActivity_nativeRequestUiPanelVisible(JNIEnv*, jobject) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeRequestUiPanelHidden(JNIEnv*, jobject) {
+    g_silentPreloadOpen.store(false);
     g_requestUiPanelHidden.store(true);
 }
 
@@ -564,11 +483,6 @@ Java_com_tucavr_VRActivity_nativeSetByButtonAsBack(JNIEnv*, jobject, jboolean en
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetHoverHapticsEnabled(JNIEnv*, jobject, jboolean enabled) {
     g_hoverHapticsEnabled.store(enabled == JNI_TRUE);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetDirectVideoLayerEnabled(JNIEnv*, jobject, jboolean enabled) {
-    g_directVideoLayerEnabled.store(enabled == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -630,8 +544,51 @@ Java_com_tucavr_VRActivity_nativePlayVideo(JNIEnv* env, jobject, jstring path, j
     const char* pathStr = env->GetStringUTFChars(path, nullptr);
     start_video_playback(pathStr, startTimeSec);
     env->ReleaseStringUTFChars(path, pathStr);
+    g_silentPreloadOpen.store(false);
     g_requestControlsPanelVisible.store(true);
     g_newVideoSessionRequested.store(true);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_tucavr_VRActivity_nativePlayVideoPausedMode(JNIEnv* env, jobject, jstring path, jboolean silent) {
+    if (!path) return 0;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return 0;
+    const auto request = silent ? start_video_playback_silent(value) : start_video_playback_paused(value);
+    env->ReleaseStringUTFChars(path, value);
+    // Keep the menu visible and suppress auto-popping the controls bar on passive preload open.
+    g_silentPreloadOpen.store(true);
+    g_newVideoSessionRequested.store(true);
+    return static_cast<jlong>(request);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativePausedOpenStatus(JNIEnv*, jobject, jlong request) {
+    return paused_open_status(static_cast<int64_t>(request));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativePausePreloaded(JNIEnv*, jobject, jlong request) {
+    pause_preloaded(static_cast<int64_t>(request));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeAuthorizePreloaded(JNIEnv*, jobject, jlong request) {
+    authorize_preloaded(static_cast<int64_t>(request));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSchedulePreloadedPlayback(JNIEnv*, jobject,
+        jlong request, jlong deadline_monotonic_ns, jdouble target_position_sec) {
+    return schedule_preloaded_playback(static_cast<int64_t>(request),
+        static_cast<int64_t>(deadline_monotonic_ns),
+        static_cast<double>(target_position_sec));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativePreloadedPlaybackStartStatus(JNIEnv*, jobject,
+        jlong request) {
+    return preloaded_playback_start_status(static_cast<int64_t>(request));
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -650,14 +607,133 @@ Java_com_tucavr_VRActivity_nativeTakeLastPlaybackError(JNIEnv* env, jobject) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeRequestAudioReopen(JNIEnv*, jobject) {
-    request_audio_reopen();
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSeekVideo(JNIEnv*, jobject, jfloat positionSeconds) {
     seek_video_playback(positionSeconds);
     g_requestControlsPanelVisible.store(true);
+}
+
+extern std::atomic<bool> g_syncCalibrationMode;
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncCalibrationStep(JNIEnv*, jobject, jint direction) {
+    return sync_calibration_step(direction);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncCalibrationSet(JNIEnv*, jobject, jint offsetMs) {
+    return sync_calibration_set(offsetMs);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetSyncCalibrationMode(JNIEnv*, jobject, jboolean enabled) {
+    g_syncCalibrationMode.store(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetLocalMuteDuringAvr(JNIEnv*, jobject, jboolean enabled) {
+    set_local_mute_during_avr(enabled == JNI_TRUE ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetAutoCalibMode(JNIEnv*, jobject, jint mode) {
+    set_auto_calib_mode(static_cast<int32_t>(mode));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeStartSyncDiagnostics(JNIEnv* env, jobject, jstring path) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    const int result = sync_diagnostics_start(value);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeEncodedAudioExportStatus(JNIEnv*, jobject) {
+    return encoded_audio_export_status();
+}
+
+#include "route_mute_status_jni.h"
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeConfigurePostSeekLabAudio(JNIEnv* env, jobject, jstring path, jstring address, jstring token, jlong epoch, jstring session, jstring source, jstring mediaId, jlong mediaGeneration, jint streamIndex) { return configureLabAudio(env, path, address, token, epoch, session, source, mediaId, mediaGeneration, streamIndex, true); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeAttachLabAudio(JNIEnv* env, jobject, jstring path, jlong request) { return attachLabAudio(env, path, request); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeArmLiveRouteMute(JNIEnv* env, jobject, jstring path, jlong request, jlong epoch, jstring session, jstring source) { return armLiveRouteMute(env, path, request, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeLiveRouteMuteConfirmed(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return routeMuteCallbackStatus(env, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeLiveRouteMuteArmed(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return routeMuteCallbackStatus(env, epoch, session, source, true); }
+extern "C" void cancel_lab_audio();
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeCancelLabAudio(JNIEnv*, jobject) { cancel_lab_audio(); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeReleaseRouteMuteAfterRemoteStop(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return releaseRouteMuteAfterRemoteStop(env, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeConfigureLabAudio(JNIEnv* env, jobject, jstring path, jstring address, jstring token, jlong epoch, jstring session, jstring source, jstring mediaId, jlong mediaGeneration, jint streamIndex) {
+    return configureLabAudio(env, path, address, token, epoch, session, source, mediaId, mediaGeneration, streamIndex);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeRouteMuteCallbackStatus(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) {
+    return routeMuteCallbackStatus(env, epoch, session, source);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncApplyStateMode(JNIEnv* env, jobject, jstring path, jdouble position,
+                                                    jboolean playing, jint allowSeek) {
+    if (!path) { sync_diagnostics_path(210, 0); return -1; }
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) { sync_diagnostics_path(211, 0); return -1; }
+    const int result = sync_apply_state(value, position, playing, allowSeek);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncApplyPreloadedState(JNIEnv* env, jobject, jstring path, jdouble position,
+                                                         jboolean playing, jboolean allowSeek, jlong request) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    const int result = sync_apply_preloaded_state(value, position, playing, allowSeek, static_cast<int64_t>(request));
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierSeek(JNIEnv* env, jobject, jstring path, jdouble position, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    int result = sync_barrier_seek(value, position, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+extern "C" JNIEXPORT jdouble JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierLanding(JNIEnv* env, jobject, jstring path, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    double result = sync_barrier_landing(value, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierLandingStatus(JNIEnv* env, jobject, jstring path, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    int result = sync_barrier_landing_status(value, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSyncDiagnostic(JNIEnv*, jobject, jint code, jint value) {
+    sync_diagnostics_path(code, value);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -690,6 +766,16 @@ Java_com_tucavr_VRActivity_nativeSetScreenMode(JNIEnv*, jobject, jint mode) {
     set_3d_mode((uint32_t)mode);
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeDetectFilenameScreenMode(JNIEnv* env, jobject, jstring name) {
+    if (!name) return -1;
+    const char* chars = env->GetStringUTFChars(name, nullptr);
+    if (!chars) return -1;
+    int32_t mode = detect_filename_screen_mode(chars);
+    env->ReleaseStringUTFChars(name, chars);
+    return mode;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetScreenModeOverride(JNIEnv*, jobject, jint mode) {
     set_screen_mode_override((int32_t)mode);
@@ -700,24 +786,9 @@ Java_com_tucavr_VRActivity_nativeToggleSwapEyes(JNIEnv*, jobject) {
     return (jint)toggle_swap_eyes();
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
+extern "C" JNIEXPORT jint JNICALL
 Java_com_tucavr_VRActivity_nativeGetSwapEyes(JNIEnv*, jobject) {
-    return (jboolean)(get_swap_eyes() != 0);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeToggleMonoView(JNIEnv*, jobject) {
-    return (jboolean)(toggle_mono_view() != 0);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeGetMonoView(JNIEnv*, jobject) {
-    return (jboolean)(get_mono_view() != 0);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetFisheyeFov(JNIEnv*, jobject, jint fov) {
-    set_fisheye_fov(static_cast<int>(fov));
+    return (jint)get_swap_eyes();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -728,6 +799,12 @@ Java_com_tucavr_VRActivity_nativeSetKeyboardActive(JNIEnv*, jobject, jboolean ac
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetFoveationEnabled(JNIEnv*, jobject, jboolean enabled) {
     set_foveation_enabled(enabled ? 1 : 0);
+}
+
+extern "C" void set_auto_refresh_rate(uint32_t enabled);
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetAutoRefreshRate(JNIEnv*, jobject, jboolean enabled) {
+    set_auto_refresh_rate(enabled ? 1 : 0);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -741,13 +818,6 @@ Java_com_tucavr_VRActivity_nativeGetFoveationMode(JNIEnv*, jobject) {
 }
 
 extern std::atomic<bool> g_resetScreenPositionRequested;
-extern std::atomic<bool> g_bedModeEnabled;
-extern std::atomic<int32_t> g_dominantHandMode;
-extern std::atomic<bool> g_recenterRequested;
-extern std::atomic<float> g_screenCurvature;
-extern std::atomic<bool> g_screenCurvatureDirty;
-extern std::atomic<uint64_t> g_screenAspect;
-extern std::atomic<bool> g_screenAspectDirty;
 extern std::atomic<bool> g_setScreenTransformRequested;
 extern std::atomic<float> g_requestedScreenPosX;
 extern std::atomic<float> g_requestedScreenPosY;
@@ -849,31 +919,6 @@ Java_com_tucavr_VRActivity_nativeResetScreenPosition(JNIEnv*, jobject) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetBedMode(JNIEnv*, jobject, jboolean enabled) {
-    g_bedModeEnabled.store(enabled == JNI_TRUE);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeGetBedMode(JNIEnv*, jobject) {
-    return g_bedModeEnabled.load() ? JNI_TRUE : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetDominantHand(JNIEnv*, jobject, jint mode) {
-    g_dominantHandMode.store(static_cast<int32_t>(vrplayer::SanitizeDominantHandMode(static_cast<int32_t>(mode))));
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetNetworkConnectTimeoutSecs(JNIEnv*, jobject, jint secs) {
-    set_network_connect_timeout_secs(static_cast<uint32_t>(secs < 0 ? 0 : secs));
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeRecenter(JNIEnv*, jobject) {
-    g_recenterRequested.store(true);
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetScreenTransform(
     JNIEnv*, jobject, jfloat posX, jfloat posY, jfloat posZ, jfloat scaleX, jfloat scaleY) {
     g_requestedScreenPosX.store(static_cast<float>(posX));
@@ -882,33 +927,6 @@ Java_com_tucavr_VRActivity_nativeSetScreenTransform(
     g_requestedScreenScaleX.store(static_cast<float>(scaleX));
     g_requestedScreenScaleY.store(static_cast<float>(scaleY));
     g_setScreenTransformRequested.store(true);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetScreenCurvature(JNIEnv*, jobject, jfloat curvature) {
-    g_screenCurvature.store(std::clamp(static_cast<float>(curvature), 0.0f, 1.0f));
-    g_screenCurvatureDirty.store(true);
-}
-
-extern "C" JNIEXPORT jfloat JNICALL
-Java_com_tucavr_VRActivity_nativeGetScreenCurvature(JNIEnv*, jobject) {
-    return g_screenCurvature.load();
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetScreenAspect(JNIEnv*, jobject, jint width, jint height) {
-    const uint64_t packed = (width > 0 && height > 0)
-                                ? (static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32) | static_cast<uint32_t>(height)
-                                : 0;
-    g_screenAspect.store(packed);
-    g_screenAspectDirty.store(true);
-}
-
-extern std::atomic<bool> g_introActive;
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetIntroActive(JNIEnv*, jobject, jboolean active) {
-    g_introActive.store(active == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -926,43 +944,6 @@ Java_com_tucavr_VRActivity_nativeSetEnvironment(JNIEnv* env, jobject, jstring en
     }
 }
 
-extern std::string g_customEnvironmentsDir;
-extern std::mutex g_customEnvironmentsDirMutex;
-std::string ValidateEnvironmentFileMessageKey(const char* path);
-int TranscodeEnvironmentTexturesToAstc(const char* modelPath);
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetCustomEnvironmentsDir(JNIEnv* env, jobject, jstring dir) {
-    if (!dir) return;
-    const char* dirStr = env->GetStringUTFChars(dir, nullptr);
-    if (!dirStr) return;
-    {
-        std::lock_guard<std::mutex> lock(g_customEnvironmentsDirMutex);
-        g_customEnvironmentsDir = dirStr;
-    }
-    env->ReleaseStringUTFChars(dir, dirStr);
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_tucavr_VRActivity_nativeValidateEnvironmentFile(JNIEnv* env, jobject, jstring path) {
-    if (!path) return env->NewStringUTF("env_error_corrupt_file");
-    const char* pathStr = env->GetStringUTFChars(path, nullptr);
-    if (!pathStr) return env->NewStringUTF("env_error_corrupt_file");
-    const std::string key = ValidateEnvironmentFileMessageKey(pathStr);
-    env->ReleaseStringUTFChars(path, pathStr);
-    return env->NewStringUTF(key.c_str());
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_tucavr_VRActivity_nativeTranscodeEnvironmentTextures(JNIEnv* env, jobject, jstring path) {
-    if (!path) return 0;
-    const char* pathStr = env->GetStringUTFChars(path, nullptr);
-    if (!pathStr) return 0;
-    const int written = TranscodeEnvironmentTexturesToAstc(pathStr);
-    env->ReleaseStringUTFChars(path, pathStr);
-    return written;
-}
-
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetPauseOnExit(JNIEnv*, jobject, jboolean enabled) {
     set_pause_on_exit(enabled ? 1 : 0);
@@ -977,7 +958,6 @@ Java_com_tucavr_VRActivity_nativeSetAmbientMode(JNIEnv*, jobject, jboolean enabl
 static std::atomic<float> g_environmentBrightness{1.0f};
 static std::atomic<float> g_screenGlowIntensity{0.85f};
 static std::atomic<float> g_colorTemperature{6500.0f};
-static std::atomic<float> g_hdrLuminance{color_grading::kHdrLuminanceDefault};
 static std::atomic<bool> g_nightModeEnabled{false};
 
 float get_environment_brightness() {
@@ -990,10 +970,6 @@ float get_screen_glow_intensity() {
 
 float get_color_temperature() {
     return g_colorTemperature.load(std::memory_order_relaxed);
-}
-
-float get_hdr_luminance() {
-    return g_hdrLuminance.load(std::memory_order_relaxed);
 }
 
 bool get_night_mode_enabled() {
@@ -1025,12 +1001,6 @@ Java_com_tucavr_VRActivity_nativeSetColorTemperature(JNIEnv*, jobject, jfloat ke
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetHdrLuminance(JNIEnv*, jobject, jfloat luminance) {
-    g_hdrLuminance.store(std::clamp(luminance, color_grading::kHdrLuminanceMin, color_grading::kHdrLuminanceMax),
-                         std::memory_order_relaxed);
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetNightMode(JNIEnv*, jobject, jboolean enabled) {
     g_nightModeEnabled.store(enabled != JNI_FALSE, std::memory_order_relaxed);
 }
@@ -1058,11 +1028,6 @@ Java_com_tucavr_VRActivity_nativeSetUpscalingMode(JNIEnv*, jobject, jint mode) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetMatchContentFrameRate(JNIEnv*, jobject, jboolean enabled) {
-    set_match_content_frame_rate(enabled ? 1 : 0);
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetThermalLevel(JNIEnv*, jobject, jint level) {
     set_thermal_level(static_cast<uint32_t>(level));
 }
@@ -1070,15 +1035,6 @@ Java_com_tucavr_VRActivity_nativeSetThermalLevel(JNIEnv*, jobject, jint level) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetDeviceTotalMemoryBytes(JNIEnv*, jobject, jlong bytes) {
     set_device_total_memory_bytes(static_cast<uint64_t>(bytes));
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetVideoDecoders(JNIEnv* env, jobject, jstring list) {
-    if (list == nullptr) return;
-    const char* s = env->GetStringUTFChars(list, nullptr);
-    if (s == nullptr) return;
-    set_video_decoders(s);
-    env->ReleaseStringUTFChars(list, s);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1104,8 +1060,6 @@ Java_com_tucavr_VRActivity_nativePlaySmb(JNIEnv* env, jobject,
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
     env->ReleaseStringUTFChars(domain, d);
-    g_requestControlsPanelVisible.store(true);
-    g_newVideoSessionRequested.store(true);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1156,14 +1110,14 @@ Java_com_tucavr_VRActivity_nativeSmbScanFolderHasMedia(JNIEnv* env, jobject,
                                                          jstring host, jint port,
                                                          jstring username, jstring password,
                                                          jstring domain, jstring share,
-                                                         jstring path, jlong cancelToken) {
+                                                         jstring path) {
     const char* h = env->GetStringUTFChars(host, nullptr);
     const char* u = env->GetStringUTFChars(username, nullptr);
     const char* pw = env->GetStringUTFChars(password, nullptr);
     const char* d = env->GetStringUTFChars(domain, nullptr);
     const char* sh = env->GetStringUTFChars(share, nullptr);
     const char* p = env->GetStringUTFChars(path, nullptr);
-    char* result = smb_scan_folder_has_media(h, (int32_t)port, u, pw, d, sh, p, (uint64_t)cancelToken);
+    char* result = smb_scan_folder_has_media(h, (int32_t)port, u, pw, d, sh, p);
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
@@ -1186,8 +1140,6 @@ Java_com_tucavr_VRActivity_nativePlayFtp(JNIEnv* env, jobject,
     env->ReleaseStringUTFChars(path, p);
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
-    g_requestControlsPanelVisible.store(true);
-    g_newVideoSessionRequested.store(true);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1213,12 +1165,12 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_tucavr_VRActivity_nativeFtpScanFolderHasMedia(JNIEnv* env, jobject,
                                                          jstring host, jint port,
                                                          jstring username, jstring password,
-                                                         jstring path, jlong cancelToken) {
+                                                         jstring path) {
     const char* h = env->GetStringUTFChars(host, nullptr);
     const char* u = env->GetStringUTFChars(username, nullptr);
     const char* pw = env->GetStringUTFChars(password, nullptr);
     const char* p = env->GetStringUTFChars(path, nullptr);
-    char* result = ftp_scan_folder_has_media(h, (int32_t)port, u, pw, p, (uint64_t)cancelToken);
+    char* result = ftp_scan_folder_has_media(h, (int32_t)port, u, pw, p);
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
@@ -1245,8 +1197,6 @@ Java_com_tucavr_VRActivity_nativePlaySftp(JNIEnv* env, jobject,
     env->ReleaseStringUTFChars(password, pw);
     env->ReleaseStringUTFChars(privateKey, k);
     env->ReleaseStringUTFChars(expectedFingerprint, fp);
-    g_requestControlsPanelVisible.store(true);
-    g_newVideoSessionRequested.store(true);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1278,14 +1228,14 @@ Java_com_tucavr_VRActivity_nativeSftpScanFolderHasMedia(JNIEnv* env, jobject,
                                                           jstring host, jint port,
                                                           jstring username, jstring password,
                                                           jstring privateKey, jstring expectedFingerprint,
-                                                          jstring path, jlong cancelToken) {
+                                                          jstring path) {
     const char* h = env->GetStringUTFChars(host, nullptr);
     const char* u = env->GetStringUTFChars(username, nullptr);
     const char* pw = env->GetStringUTFChars(password, nullptr);
     const char* k = env->GetStringUTFChars(privateKey, nullptr);
     const char* fp = env->GetStringUTFChars(expectedFingerprint, nullptr);
     const char* p = env->GetStringUTFChars(path, nullptr);
-    char* result = sftp_scan_folder_has_media(h, (int32_t)port, u, pw, k, fp, p, (uint64_t)cancelToken);
+    char* result = sftp_scan_folder_has_media(h, (int32_t)port, u, pw, k, fp, p);
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
@@ -1305,7 +1255,7 @@ Java_com_tucavr_VRActivity_nativeSftpProbeHostKey(JNIEnv* env, jobject,
     return RustStringToJStringAndFree(env, result);
 }
 
-// Drops the pooled SMB/SFTP/FTP/NFS sessions of a removed server. Does not block.
+// Drops the pooled SMB/SFTP sessions of a removed server. Does not block.
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSmbClosePooledSessions(JNIEnv* env, jobject,
                                                           jstring host, jint port) {
@@ -1323,22 +1273,6 @@ Java_com_tucavr_VRActivity_nativeSftpClosePooledSessions(JNIEnv* env, jobject,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeFtpClosePooledSessions(JNIEnv* env, jobject,
-                                                          jstring host, jint port) {
-    const char* h = env->GetStringUTFChars(host, nullptr);
-    ftp_close_pooled_sessions(h, (int32_t)port);
-    env->ReleaseStringUTFChars(host, h);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeNfsClosePooledSessions(JNIEnv* env, jobject,
-                                                          jstring host, jint port) {
-    const char* h = env->GetStringUTFChars(host, nullptr);
-    nfs_close_pooled_sessions(h, (int32_t)port);
-    env->ReleaseStringUTFChars(host, h);
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativePlayNfs(JNIEnv* env, jobject,
                                             jstring host, jint port, jstring exportPath,
                                             jstring filePath, jint version, jfloat startTimeSec) {
@@ -1349,8 +1283,6 @@ Java_com_tucavr_VRActivity_nativePlayNfs(JNIEnv* env, jobject,
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(exportPath, ep);
     env->ReleaseStringUTFChars(filePath, fp);
-    g_requestControlsPanelVisible.store(true);
-    g_newVideoSessionRequested.store(true);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1374,11 +1306,11 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_tucavr_VRActivity_nativeNfsScanFolderHasMedia(JNIEnv* env, jobject,
                                                          jstring host, jint port,
                                                          jstring exportPath, jstring dirPath,
-                                                         jint version, jlong cancelToken) {
+                                                         jint version) {
     const char* h = env->GetStringUTFChars(host, nullptr);
     const char* ep = env->GetStringUTFChars(exportPath, nullptr);
     const char* dp = env->GetStringUTFChars(dirPath, nullptr);
-    char* result = nfs_scan_folder_has_media(h, (int32_t)port, ep, dp, (int32_t)version, (uint64_t)cancelToken);
+    char* result = nfs_scan_folder_has_media(h, (int32_t)port, ep, dp, (int32_t)version);
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(exportPath, ep);
     env->ReleaseStringUTFChars(dirPath, dp);
@@ -1411,8 +1343,6 @@ Java_com_tucavr_VRActivity_nativePlayWebdav(JNIEnv* env, jobject,
     env->ReleaseStringUTFChars(filePath, fp);
     env->ReleaseStringUTFChars(username, u);
     env->ReleaseStringUTFChars(password, pw);
-    g_requestControlsPanelVisible.store(true);
-    g_newVideoSessionRequested.store(true);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1443,14 +1373,14 @@ Java_com_tucavr_VRActivity_nativeWebdavScanFolderHasMedia(JNIEnv* env, jobject,
                                                             jstring host, jint port,
                                                             jstring basePath, jstring dirPath,
                                                             jstring username, jstring password,
-                                                            jboolean useHttps, jboolean acceptInvalidCerts, jlong cancelToken) {
+                                                            jboolean useHttps, jboolean acceptInvalidCerts) {
     const char* h = env->GetStringUTFChars(host, nullptr);
     const char* bp = env->GetStringUTFChars(basePath, nullptr);
     const char* dp = env->GetStringUTFChars(dirPath, nullptr);
     const char* u = env->GetStringUTFChars(username, nullptr);
     const char* pw = env->GetStringUTFChars(password, nullptr);
     char* result = webdav_scan_folder_has_media(h, (int32_t)port, bp, dp, u, pw,
-                                        useHttps ? 1 : 0, acceptInvalidCerts ? 1 : 0, (uint64_t)cancelToken);
+                                        useHttps ? 1 : 0, acceptInvalidCerts ? 1 : 0);
     env->ReleaseStringUTFChars(host, h);
     env->ReleaseStringUTFChars(basePath, bp);
     env->ReleaseStringUTFChars(dirPath, dp);
@@ -1575,11 +1505,6 @@ Java_com_tucavr_VRActivity_nativeThumbnailSessionDecode(JNIEnv* env, jobject, jl
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeThumbnailSessionClose(JNIEnv*, jobject, jlong handle) {
     thumbnail_session_close((uint64_t)handle);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeCancelFolderScan(JNIEnv*, jobject, jlong cancelToken) {
-    cancel_folder_scan((uint64_t)cancelToken);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1835,29 +1760,6 @@ Java_com_tucavr_VRActivity_nativeSetSubtitleTrack(JNIEnv* env, jobject, jint tra
     set_subtitle_track((int32_t)trackIndex);
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeUpdateTextSubtitleBitmap(
-    JNIEnv* env, jobject, jlong seq, jbyteArray rgba, jint width, jint height) {
-    if (!rgba || width <= 0 || height <= 0) return;
-    const uint64_t seqU64 = static_cast<uint64_t>(seq);
-    if (seqU64 != g_textSubtitleSeq.load(std::memory_order_acquire)) {
-        return;
-    }
-    const jsize len = env->GetArrayLength(rgba);
-    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-    if (len < 0 || static_cast<size_t>(len) < expected) return;
-    std::vector<uint8_t> buf(static_cast<size_t>(len));
-    env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(buf.data()));
-    {
-        std::lock_guard<std::mutex> lock(g_textSubtitleMutex);
-        g_textSubtitleRgba = std::move(buf);
-        g_textSubtitleWidth = static_cast<uint32_t>(width);
-        g_textSubtitleHeight = static_cast<uint32_t>(height);
-        g_textSubtitleReadySeq = seqU64;
-    }
-    g_textSubtitleDirty.store(true, std::memory_order_release);
-}
-
 extern "C" JNIEXPORT jint JNICALL
 Java_com_tucavr_VRActivity_nativeGetSubtitleTrack(JNIEnv* env, jobject) {
     return (jint)get_subtitle_track();
@@ -1890,12 +1792,6 @@ Java_com_tucavr_VRActivity_nativeGetSubtitleTrackCount(JNIEnv* env, jobject) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_tucavr_VRActivity_nativeGetSubtitleTrackInfoWire(JNIEnv* env, jobject) {
     char* result = get_subtitle_track_info_wire();
-    return RustStringToJStringAndFree(env, result);
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_tucavr_VRActivity_nativeGetAudioTrackInfoWire(JNIEnv* env, jobject) {
-    char* result = get_audio_track_info_wire();
     return RustStringToJStringAndFree(env, result);
 }
 

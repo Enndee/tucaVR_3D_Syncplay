@@ -20,6 +20,7 @@ captures/
 # Rust/Cargo
 **/target/
 **/*.rs.bk
+Cargo.lock
 
 # C++/CMake
 CMakeCache.txt
@@ -55,4 +56,24 @@ ffmpeg-android-maker
 
 # Git worktrees isolados
 .worktrees/
+
+# Python / PyInstaller / Server artifacts
+.conda/
+*.pyc
+*.pyo
+*.spec.bak
+shared_server/build/
+shared_server/dist/
+*.exe
+*.apk
+*.aab
+*.zip
+
+# Large generated calibration media & local configs/secrets
+calibration/generated/
+*.keystore
+*.jks
+tucaVR-shared-server*.json
+diagnostics/trials/
+
 

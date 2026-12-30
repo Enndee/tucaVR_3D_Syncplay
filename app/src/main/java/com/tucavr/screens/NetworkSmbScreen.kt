@@ -30,7 +30,6 @@ import com.tucavr.filebrowser.MediaEntry
 import com.tucavr.filebrowser.MediaFilterEngine
 import com.tucavr.filebrowser.MediaMetadataReader
 import com.tucavr.filebrowser.MediaTypeFilter
-import com.tucavr.filebrowser.NativeCancellation
 import com.tucavr.filebrowser.NetworkDirectoryLoader
 import com.tucavr.filebrowser.NetworkDirectoryState
 import com.tucavr.filebrowser.NetworkThumbnailGenerator
@@ -39,7 +38,6 @@ import com.tucavr.filebrowser.canReuseBrowser
 import com.tucavr.filebrowser.sortMediaEntries
 import com.tucavr.navigation.Destination
 import com.tucavr.navigation.PlaybackSource
-import com.tucavr.network.NetworkError
 import com.tucavr.network.SmbCredentialStore
 import com.tucavr.network.SmbServer
 import com.tucavr.screens.adapters.FileAdapter
@@ -72,7 +70,7 @@ class NetworkSmbScreen(
     var browsePath: String = ""
 
     private val directoryLoader = NetworkDirectoryLoader(scope)
-    private val folderConfigStore = FolderConfigStore.getInstance(context)
+    private val folderConfigStore = FolderConfigStore(context)
     private var adapter: FileAdapter? = null
     private var recyclerView: RecyclerView? = null
     private var rootLayout: LinearLayout? = null
@@ -229,7 +227,7 @@ class NetworkSmbScreen(
                             statusText.text =
                                 context.getString(
                                     R.string.network_smb_form_status_error_format,
-                                    NetworkError.userMessage(context, result),
+                                    result.removePrefix("ERROR:"),
                                 )
                         } else {
                             val shares = result.split("\n").filter { it.isNotBlank() }
@@ -526,11 +524,7 @@ class NetworkSmbScreen(
     ) {
         directoryLoader.loadDirectory(
             forceRefresh = forceRefresh,
-            historyBatchFor = { entries ->
-                activity.historyTracker.findExistingForMediaEntries(entries) { entry ->
-                    PlaybackSource.Smb(server, entry.path, entry.sizeBytes)
-                }
-            },
+            historyFor = { entry -> activity.historyTracker.findExisting(PlaybackSource.Smb(server, entry.path, entry.sizeBytes)) },
             path = browsePath,
             fetchRaw = {
                 activity.nativeSmbListDirectory(
@@ -550,18 +544,15 @@ class NetworkSmbScreen(
                     folderKeyFor = { entry -> CacheKeys.forFolder("smb", server.host, server.port, server.share, entry.path) },
                     scanFnFor = { entry ->
                         {
-                            NativeCancellation.run(activity::nativeCancelFolderScan) { cancelToken ->
-                                activity.nativeSmbScanFolderHasMedia(
-                                    server.host,
-                                    server.port,
-                                    server.username,
-                                    server.password,
-                                    server.domain,
-                                    server.share,
-                                    entry.path,
-                                    cancelToken,
-                                )
-                            }
+                            activity.nativeSmbScanFolderHasMedia(
+                                server.host,
+                                server.port,
+                                server.username,
+                                server.password,
+                                server.domain,
+                                server.share,
+                                entry.path,
+                            )
                         }
                     },
                 ),
@@ -578,7 +569,7 @@ class NetworkSmbScreen(
             }
             is NetworkDirectoryState.Error -> {
                 cachedRawEntries = emptyList()
-                val msg = context.getString(R.string.network_smb_form_status_error_format, NetworkError.userMessage(context, state.message))
+                val msg = context.getString(R.string.network_smb_form_status_error_format, state.message)
                 countLabel?.text = msg
                 emptyLabel?.text = msg
                 clearFiltersButton?.visibility = View.GONE

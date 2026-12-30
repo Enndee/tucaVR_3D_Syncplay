@@ -1,24 +1,12 @@
 package com.tucavr.browser.ui
 
-import android.graphics.Bitmap
-import android.net.http.SslError
+import android.net.Uri
 import android.text.InputType
 import android.view.KeyEvent
-import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.webkit.PermissionRequest
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.SslErrorHandler
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,15 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,7 +30,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,37 +41,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.tucavr.R
 import com.tucavr.browser.data.BrowserBookmark
-import com.tucavr.browser.domain.BrowserAddressResolver
 import com.tucavr.browser.engine.BrowserErrorPage
-import com.tucavr.browser.engine.BrowserInputScript
-import com.tucavr.browser.engine.BrowserMediaDetector
 import com.tucavr.browser.engine.BrowserMediaScript
-import com.tucavr.browser.engine.DetectedPageMedia
-import com.tucavr.browser.engine.VRBrowserController
 import com.tucavr.browser.state.MediaCommand
 import com.tucavr.browser.state.WebBrowserEvent
 import com.tucavr.browser.state.WebBrowserUiState
-import com.tucavr.debug.VRLog
 import com.tucavr.designsystem.KeyboardBinding
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.collectLatest
-import java.util.Collections
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebRequestError
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
-private const val ERROR_PAGE_BASE_URL = "about:tucavr-error"
-private const val MAX_INTERCEPTED_STREAMS = 24
+private const val ERROR_PAGE_SCHEME = "data:"
 
 @Composable
 fun WebBrowserScreen(
     state: WebBrowserUiState,
     mediaCommands: SharedFlow<MediaCommand>,
-    browserController: VRBrowserController? = null,
-    canOpenInMetaBrowser: Boolean = false,
-    onOpenInMetaBrowser: ((String) -> Boolean)? = null,
-    onOpenMediaInPlayer: ((String) -> Unit)? = null,
-    onPageMediaUpdated: ((DetectedPageMedia) -> Unit)? = null,
+    geckoSession: GeckoSession? = null,
     onShowNativeKeyboard: ((KeyboardBinding) -> Unit)? = null,
     onHideNativeKeyboard: (() -> Unit)? = null,
     onCloseBrowser: (() -> Unit)? = null,
@@ -105,60 +80,56 @@ fun WebBrowserScreen(
     ) -> Unit,
 ) {
     val isPreviewMode = LocalInspectionMode.current
-    // The WebView delegates below outlive a language switch (they are keyed on the controller), so they
-    // read these through state instead of capturing the values of the first composition.
-    val loadFailedMessage by rememberUpdatedState(stringResource(R.string.webbrowser_status_load_failed))
-    val protectedMediaMessage by rememberUpdatedState(stringResource(R.string.webbrowser_status_media_protected))
-    val metaBrowserFailedMessage by rememberUpdatedState(stringResource(R.string.webbrowser_status_open_meta_browser_failed))
-    val context by rememberUpdatedState(LocalContext.current)
-    val latestOnPageMediaUpdated by rememberUpdatedState(onPageMediaUpdated)
+    val loadFailedMessage = stringResource(R.string.webbrowser_status_load_failed)
+    val context = LocalContext.current
     val errorPageServed = remember { AtomicBoolean(false) }
     val userStopped = remember { AtomicBoolean(false) }
-    val interceptedStreamUrls = remember { Collections.synchronizedList(ArrayList<String>()) }
-    val lastMediaJson = remember { AtomicReference<String?>(null) }
-    val webView = browserController?.webView
-    var customFullscreenView by remember { mutableStateOf<View?>(null) }
-    var customFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+    var geckoViewRef by remember { mutableStateOf<GeckoView?>(null) }
 
     // Horizon OS native keyboard binding for sending text input to the web page
-    val webKeyboardText = remember(webView) { mutableStateOf("") }
     val webKeyboardBinding =
-        remember(webView) {
+        remember(geckoViewRef) {
             object : KeyboardBinding {
-                override fun currentText(): CharSequence = webKeyboardText.value
+                private var webText = ""
+
+                override fun currentText(): CharSequence = webText
 
                 override fun onKeyboardText(
                     text: CharSequence,
                     selection: Int,
                 ) {
-                    val view = webView ?: return
-                    val previous = webKeyboardText.value
+                    val view = geckoViewRef ?: return
                     val newStr = text.toString()
-                    val script = BrowserInputScript.diffEditScript(previous, newStr)
-                    webKeyboardText.value = newStr
-                    if (script != null) {
-                        view.evaluateJavascript(script) { result ->
-                            if (result == "false") {
-                                val ic = browserController.activeInputConnection ?: return@evaluateJavascript
-                                when {
-                                    newStr.startsWith(previous) ->
-                                        ic.commitText(newStr.substring(previous.length), 1)
-                                    previous.startsWith(newStr) ->
-                                        ic.deleteSurroundingText(previous.length - newStr.length, 0)
-                                    else -> {
-                                        ic.deleteSurroundingText(previous.length, 0)
-                                        ic.commitText(newStr, 1)
-                                    }
-                                }
-                            }
+                    if (newStr.length > webText.length) {
+                        val added = newStr.substring(webText.length)
+                        for (c in added) {
+                            val downEvent =
+                                KeyEvent(
+                                    android.os.SystemClock.uptimeMillis(),
+                                    c.toString(),
+                                    0,
+                                    0,
+                                )
+                            view.dispatchKeyEvent(downEvent)
+                        }
+                    } else if (newStr.length < webText.length) {
+                        val diff = webText.length - newStr.length
+                        for (i in 0 until diff) {
+                            val delDown = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)
+                            val delUp = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)
+                            view.dispatchKeyEvent(delDown)
+                            view.dispatchKeyEvent(delUp)
                         }
                     }
+                    webText = newStr
                 }
 
                 override fun onImeAction(actionId: Int) {
-                    val view = webView ?: return
-                    view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-                    view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                    val view = geckoViewRef ?: return
+                    val enterDown = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)
+                    val enterUp = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)
+                    view.dispatchKeyEvent(enterDown)
+                    view.dispatchKeyEvent(enterUp)
                     onHideNativeKeyboard?.invoke()
                 }
 
@@ -167,250 +138,140 @@ fun WebBrowserScreen(
             }
         }
 
-    // Configure WebView clients for navigation, DRM permissions, fullscreen, and native keyboard
-    DisposableEffect(browserController) {
-        val controller = browserController ?: return@DisposableEffect onDispose {}
-        val view = controller.webView
+    // Configure GeckoSession delegates to update state, fullscreen, and native keyboard
+    DisposableEffect(geckoSession) {
+        val session = geckoSession ?: return@DisposableEffect onDispose {}
 
-        controller.onWebInputFocusChanged = { focused, initialText ->
-            if (focused) {
-                webKeyboardText.value = initialText
-                onShowNativeKeyboard?.invoke(webKeyboardBinding)
-            } else {
-                onHideNativeKeyboard?.invoke()
-            }
-        }
-
-        controller.onWebInputConnectionCreated = {
-            onShowNativeKeyboard?.invoke(webKeyboardBinding)
-        }
-
-        controller.onPageMediaStateChanged = { json ->
-            lastMediaJson.set(json)
-            val snapshot = synchronized(interceptedStreamUrls) { interceptedStreamUrls.toList() }
-            val parsed = BrowserMediaDetector.parseMediaStateJson(json, snapshot)
-            latestOnPageMediaUpdated?.invoke(parsed)
-        }
-
-        view.webViewClient =
-            object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    val reqUrl = request.url?.toString()
-                    if (BrowserMediaDetector.isDirectMediaStreamUrl(reqUrl) && reqUrl != null) {
-                        val added =
-                            synchronized(interceptedStreamUrls) {
-                                if (reqUrl !in interceptedStreamUrls && interceptedStreamUrls.size < MAX_INTERCEPTED_STREAMS) {
-                                    interceptedStreamUrls.add(reqUrl)
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                        if (added) {
-                            view.post {
-                                val rawJson = lastMediaJson.get()
-                                val snapshot = synchronized(interceptedStreamUrls) { interceptedStreamUrls.toList() }
-                                val updated =
-                                    if (rawJson != null) {
-                                        BrowserMediaDetector.parseMediaStateJson(rawJson, snapshot)
-                                    } else {
-                                        val ranked =
-                                            BrowserMediaDetector.rankMediaSources(
-                                                domSources = emptyList(),
-                                                interceptedStreamUrls = snapshot,
-                                                hasMediaKeys = false,
-                                            )
-                                        DetectedPageMedia(
-                                            directUrl = ranked.firstOrNull()?.url,
-                                            sources = ranked,
-                                        )
-                                    }
-                                latestOnPageMediaUpdated?.invoke(updated)
-                            }
-                        }
-                    }
-                    return null
+        val navDelegate =
+            object : GeckoSession.NavigationDelegate {
+                override fun onLocationChange(
+                    session: GeckoSession,
+                    url: String?,
+                    permissions: List<GeckoSession.PermissionDelegate.ContentPermission>,
+                ) {
+                    if (url?.startsWith(ERROR_PAGE_SCHEME) == true) return
+                    updateWebViewState(url, null, null, null, null, null, null, null)
                 }
 
-                override fun onPageStarted(
-                    view: WebView,
-                    url: String?,
-                    favicon: Bitmap?,
+                override fun onLoadError(
+                    session: GeckoSession,
+                    uri: String?,
+                    error: WebRequestError,
+                ): GeckoResult<String>? {
+                    errorPageServed.set(true)
+                    val kind = BrowserErrorPage.kindOf(error.category, error.code)
+                    val html =
+                        BrowserErrorPage.html(
+                            failedUrl = uri,
+                            title = context.getString(R.string.webbrowser_error_title),
+                            description = context.getString(kind.descriptionRes),
+                            urlLabel = context.getString(R.string.webbrowser_error_label_url),
+                            retryLabel = context.getString(R.string.webbrowser_btn_retry),
+                        )
+                    return GeckoResult.fromValue("${ERROR_PAGE_SCHEME}text/html;charset=utf-8," + Uri.encode(html))
+                }
+
+                override fun onCanGoBack(
+                    session: GeckoSession,
+                    canGoBack: Boolean,
                 ) {
-                    val isErrorPage = url?.startsWith(ERROR_PAGE_BASE_URL) == true
+                    updateWebViewState(null, null, null, null, canGoBack, null, null, null)
+                }
+
+                override fun onCanGoForward(
+                    session: GeckoSession,
+                    canGoForward: Boolean,
+                ) {
+                    updateWebViewState(null, null, null, null, null, canGoForward, null, null)
+                }
+            }
+
+        val progressDelegate =
+            object : GeckoSession.ProgressDelegate {
+                override fun onPageStart(
+                    session: GeckoSession,
+                    url: String,
+                ) {
+                    val isErrorPage = url.startsWith(ERROR_PAGE_SCHEME)
                     if (!isErrorPage) {
                         errorPageServed.set(false)
                         userStopped.set(false)
-                        synchronized(interceptedStreamUrls) { interceptedStreamUrls.clear() }
-                        lastMediaJson.set(null)
-                        latestOnPageMediaUpdated?.invoke(DetectedPageMedia())
                     }
-                    updateWebViewState(
-                        if (isErrorPage) null else url,
-                        true,
-                        0,
-                        null,
-                        view.canGoBack(),
-                        view.canGoForward(),
-                        null,
-                        null,
-                    )
+                    updateWebViewState(if (isErrorPage) null else url, true, 0, null, null, null, null, null)
                 }
 
-                override fun onPageFinished(
-                    view: WebView,
-                    url: String?,
+                override fun onPageStop(
+                    session: GeckoSession,
+                    success: Boolean,
                 ) {
-                    val isErrorPage = url?.startsWith(ERROR_PAGE_BASE_URL) == true
-                    if (!isErrorPage) {
-                        view.evaluateJavascript(
-                            BrowserInputScript.focusBridgeScript(VRBrowserController.IME_BRIDGE_NAME),
-                            null,
-                        )
-                        view.evaluateJavascript(
-                            BrowserMediaScript.observerScript(VRBrowserController.MEDIA_BRIDGE_NAME),
-                            null,
-                        )
-                    }
-                    userStopped.set(false)
+                    val stoppedByUser = userStopped.getAndSet(false)
+                    val showBanner = !success && !errorPageServed.get() && !stoppedByUser
                     updateWebViewState(
-                        if (isErrorPage) null else url,
+                        null,
                         false,
                         100,
-                        view.title,
-                        view.canGoBack(),
-                        view.canGoForward(),
                         null,
                         null,
+                        null,
+                        null,
+                        if (showBanner) loadFailedMessage else null,
                     )
                 }
 
-                override fun doUpdateVisitedHistory(
-                    view: WebView,
-                    url: String?,
-                    isReload: Boolean,
+                override fun onProgressChange(
+                    session: GeckoSession,
+                    progress: Int,
                 ) {
-                    if (url?.startsWith(ERROR_PAGE_BASE_URL) == true) return
-                    updateWebViewState(url, null, null, null, view.canGoBack(), view.canGoForward(), null, null)
-                }
-
-                override fun onReceivedError(
-                    view: WebView,
-                    request: WebResourceRequest,
-                    error: WebResourceError,
-                ) {
-                    if (!request.isForMainFrame) return
-                    if (userStopped.get()) return
-                    errorPageServed.set(true)
-                    val kind = BrowserErrorPage.kindOfWebViewError(error.errorCode)
-                    val html =
-                        BrowserErrorPage.html(
-                            failedUrl = request.url?.toString(),
-                            title = context.getString(R.string.webbrowser_error_title),
-                            description = context.getString(kind.descriptionRes),
-                            urlLabel = context.getString(R.string.webbrowser_error_label_url),
-                            retryLabel = context.getString(R.string.webbrowser_btn_retry),
-                        )
-                    view.loadDataWithBaseURL(ERROR_PAGE_BASE_URL, html, "text/html", "utf-8", request.url?.toString())
-                    updateWebViewState(null, false, 100, null, view.canGoBack(), view.canGoForward(), null, null)
-                }
-
-                override fun onReceivedSslError(
-                    view: WebView,
-                    handler: SslErrorHandler,
-                    error: SslError,
-                ) {
-                    handler.cancel()
-                    errorPageServed.set(true)
-                    val kind = BrowserErrorPage.kindOfWebViewError(error.primaryError, isSslError = true)
-                    val html =
-                        BrowserErrorPage.html(
-                            failedUrl = error.url,
-                            title = context.getString(R.string.webbrowser_error_title),
-                            description = context.getString(kind.descriptionRes),
-                            urlLabel = context.getString(R.string.webbrowser_error_label_url),
-                            retryLabel = context.getString(R.string.webbrowser_btn_retry),
-                        )
-                    view.loadDataWithBaseURL(ERROR_PAGE_BASE_URL, html, "text/html", "utf-8", error.url)
-                    updateWebViewState(null, false, 100, null, view.canGoBack(), view.canGoForward(), null, null)
-                }
-
-                override fun onRenderProcessGone(
-                    view: WebView,
-                    detail: RenderProcessGoneDetail,
-                ): Boolean {
-                    VRLog.e(
-                        "[WEB-Browser] WebView render process gone: didCrash=${detail.didCrash()} " +
-                            "priority=${detail.rendererPriorityAtExit()}",
-                    )
-                    updateWebViewState(null, false, 100, null, null, null, null, loadFailedMessage)
-                    return true
+                    updateWebViewState(null, null, progress, null, null, null, null, null)
                 }
             }
 
-        view.webChromeClient =
-            object : WebChromeClient() {
-                override fun onProgressChanged(
-                    view: WebView,
-                    newProgress: Int,
-                ) {
-                    updateWebViewState(null, null, newProgress, null, null, null, null, null)
-                }
-
-                override fun onReceivedTitle(
-                    view: WebView,
+        val contentDelegate =
+            object : GeckoSession.ContentDelegate {
+                override fun onTitleChange(
+                    session: GeckoSession,
                     title: String?,
                 ) {
                     updateWebViewState(null, null, null, title, null, null, null, null)
                 }
 
-                override fun onPermissionRequest(request: PermissionRequest) {
-                    val granted =
-                        request.resources.filter { res ->
-                            res == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
-                        }.toTypedArray()
-                    VRLog.d(
-                        "[WEB-Browser] WebView permission request origin=${request.origin} " +
-                            "granted=${granted.joinToString()}",
-                    )
-                    if (granted.isNotEmpty()) {
-                        request.grant(granted)
-                    } else {
-                        request.deny()
-                    }
-                }
-
-                override fun onShowCustomView(
-                    view: View?,
-                    callback: CustomViewCallback?,
+                override fun onFullScreen(
+                    session: GeckoSession,
+                    fullScreen: Boolean,
                 ) {
-                    customFullscreenView = view
-                    customFullscreenCallback = callback
-                    updateWebViewState(null, null, null, null, null, null, true, null)
-                }
-
-                override fun onHideCustomView() {
-                    customFullscreenView = null
-                    customFullscreenCallback = null
-                    updateWebViewState(null, null, null, null, null, null, false, null)
+                    updateWebViewState(null, null, null, null, null, null, fullScreen, null)
                 }
             }
 
+        session.navigationDelegate = navDelegate
+        session.progressDelegate = progressDelegate
+        session.contentDelegate = contentDelegate
+
+        session.textInput.setDelegate(
+            object : GeckoSession.TextInputDelegate {
+                override fun showSoftInput(session: GeckoSession) {
+                    onShowNativeKeyboard?.invoke(webKeyboardBinding)
+                }
+
+                override fun hideSoftInput(session: GeckoSession) {
+                    onHideNativeKeyboard?.invoke()
+                }
+            },
+        )
+
         onDispose {
-            controller.onWebInputFocusChanged = null
-            controller.onWebInputConnectionCreated = null
-            controller.onPageMediaStateChanged = null
+            if (session.navigationDelegate === navDelegate) session.navigationDelegate = null
+            if (session.progressDelegate === progressDelegate) session.progressDelegate = null
+            if (session.contentDelegate === contentDelegate) session.contentDelegate = null
+            session.textInput.setDelegate(null)
         }
     }
 
-    // Listen for cross-presentation media commands and evaluate JavaScript directly in WebView (#118)
-    LaunchedEffect(mediaCommands, webView) {
+    // Listen for cross-presentation media commands and inject JavaScript into GeckoSession
+    LaunchedEffect(mediaCommands, geckoSession) {
         mediaCommands.collectLatest { command ->
-            val view = webView ?: return@collectLatest
-            view.evaluateJavascript(BrowserMediaScript.evalFor(command), null)
+            val session = geckoSession ?: return@collectLatest
+            session.loadUri(BrowserMediaScript.uriFor(command))
         }
     }
 
@@ -425,21 +286,20 @@ fun WebBrowserScreen(
             if (!state.isFullScreen) {
                 BrowserToolbar(
                     state = state,
-                    canOpenInMetaBrowser = canOpenInMetaBrowser,
                     onShowNativeKeyboard = onShowNativeKeyboard,
                     onHideNativeKeyboard = onHideNativeKeyboard,
                     onEvent = { event ->
                         when (event) {
-                            is WebBrowserEvent.GoBack -> if (webView?.canGoBack() == true) webView.goBack()
-                            is WebBrowserEvent.GoForward -> if (webView?.canGoForward() == true) webView.goForward()
-                            is WebBrowserEvent.Reload -> webView?.reload()
+                            is WebBrowserEvent.GoBack -> geckoSession?.goBack()
+                            is WebBrowserEvent.GoForward -> geckoSession?.goForward()
+                            is WebBrowserEvent.Reload -> geckoSession?.reload()
                             is WebBrowserEvent.Stop -> {
                                 userStopped.set(true)
-                                webView?.stopLoading()
+                                geckoSession?.stop()
                                 onEvent(event)
                             }
                             is WebBrowserEvent.GoHome -> {
-                                webView?.loadUrl("about:blank")
+                                geckoSession?.loadUri("about:blank")
                                 onEvent(event)
                             }
                             is WebBrowserEvent.CloseBrowser -> {
@@ -450,18 +310,20 @@ fun WebBrowserScreen(
                                 onEvent(event)
                                 onToggleGeometry?.invoke(!state.isCurvedGeometry)
                             }
-                            is WebBrowserEvent.OpenInMetaBrowser -> {
-                                val launched = onOpenInMetaBrowser?.invoke(state.url) ?: false
-                                if (!launched) {
-                                    updateWebViewState(null, null, null, null, null, null, null, metaBrowserFailedMessage)
-                                }
-                                onEvent(event)
-                            }
                             is WebBrowserEvent.OnUrlSubmitted -> {
-                                val targetUrl = BrowserAddressResolver.resolve(event.url, state.searchEngine)
-                                if (targetUrl.isNotEmpty() && !state.isLoadingUrl(targetUrl)) {
-                                    onEvent(WebBrowserEvent.OnUrlSubmitted(targetUrl))
-                                    webView?.loadUrl(targetUrl)
+                                val submitted = event.url.trim()
+                                val targetUrl =
+                                    if (submitted.startsWith("http://") ||
+                                        submitted.startsWith("https://") ||
+                                        submitted.startsWith("about:")
+                                    ) {
+                                        submitted
+                                    } else {
+                                        "https://$submitted"
+                                    }
+                                if (!state.isLoadingUrl(targetUrl)) {
+                                    onEvent(event)
+                                    geckoSession?.loadUri(targetUrl)
                                 }
                             }
                             else -> onEvent(event)
@@ -496,7 +358,7 @@ fun WebBrowserScreen(
                 }
             }
 
-            // Main content: shortcuts panel (about:blank) or System WebView viewport
+            // Main content: shortcuts panel (about:blank) or GeckoView viewport
             Box(
                 modifier =
                     Modifier
@@ -506,13 +368,9 @@ fun WebBrowserScreen(
                 if (state.url == "about:blank" || state.url.isBlank()) {
                     ShortcutsPanel(
                         bookmarks = state.bookmarks,
-                        searchEngine = state.searchEngine,
-                        onSelectSearchEngine = { engine ->
-                            onEvent(WebBrowserEvent.SelectSearchEngine(engine))
-                        },
                         onBookmarkClick = { bookmark ->
                             onEvent(WebBrowserEvent.OnUrlSubmitted(bookmark.url))
-                            webView?.loadUrl(bookmark.url)
+                            geckoSession?.loadUri(bookmark.url)
                         },
                         onAddBookmarkClick = {
                             onEvent(WebBrowserEvent.OpenAddBookmarkModal)
@@ -534,7 +392,7 @@ fun WebBrowserScreen(
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                text = stringResource(R.string.home_btn_web_browser),
+                                text = "GeckoView Engine (Widevine DRM Enabled)",
                                 color = BrowserColors.accent,
                                 style = MaterialTheme.typography.titleMedium,
                             )
@@ -547,45 +405,34 @@ fun WebBrowserScreen(
                         }
                     }
                 } else {
-                    val activeView: View? = customFullscreenView ?: webView
-                    if (activeView != null) {
-                        AndroidView(
-                            factory = { ctx ->
-                                FrameLayout(ctx).apply {
-                                    layoutParams =
-                                        FrameLayout.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                        )
-                                }
-                            },
-                            update = { container ->
-                                if (container.childCount != 1 || container.getChildAt(0) !== activeView) {
-                                    container.removeAllViews()
-                                    (activeView.parent as? ViewGroup)?.removeView(activeView)
-                                    container.addView(
-                                        activeView,
-                                        FrameLayout.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ),
+                    AndroidView(
+                        factory = { context ->
+                            GeckoView(context).apply {
+                                layoutParams =
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
                                     )
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                                isFocusable = true
+                                isFocusableInTouchMode = true
+                                geckoSession?.let { setSession(it) }
+                                geckoViewRef = this
+                            }
+                        },
+                        update = { geckoView ->
+                            geckoViewRef = geckoView
+                            geckoSession?.let { session ->
+                                geckoView.setSession(session)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
 
                 // Floating button to exit fullscreen mode
                 if (state.isFullScreen) {
                     Button(
-                        onClick = {
-                            customFullscreenCallback?.onCustomViewHidden()
-                            customFullscreenView = null
-                            customFullscreenCallback = null
-                            updateWebViewState(null, null, null, null, null, null, false, null)
-                        },
+                        onClick = { geckoSession?.exitFullScreen() },
                         colors =
                             ButtonDefaults.buttonColors(
                                 containerColor = BrowserColors.surface.copy(alpha = 0.8f),
@@ -600,27 +447,6 @@ fun WebBrowserScreen(
                     }
                 }
             }
-
-            // In-browser media control bar (#118) + Open in tucaVR Player action (#115)
-            if (!state.isFullScreen &&
-                state.url != "about:blank" &&
-                state.url.isNotBlank() &&
-                state.pageMedia.shouldShowMediaBar
-            ) {
-                BrowserMediaBar(
-                    media = state.pageMedia,
-                    onMediaCommand = { cmd -> onEvent(WebBrowserEvent.SendMediaCommand(cmd)) },
-                    onOpenInPlayer = { selectedUrl ->
-                        if (state.pageMedia.isPlayableInNativePlayer && selectedUrl != null) {
-                            onEvent(WebBrowserEvent.SendMediaCommand(MediaCommand.Pause))
-                            onEvent(WebBrowserEvent.OpenMediaInPlayer)
-                            onOpenMediaInPlayer?.invoke(selectedUrl)
-                        } else {
-                            updateWebViewState(null, null, null, null, null, null, null, protectedMediaMessage)
-                        }
-                    },
-                )
-            }
         }
 
         // Add/edit bookmarks modal
@@ -634,130 +460,6 @@ fun WebBrowserScreen(
                     onEvent(WebBrowserEvent.SaveBookmark(title, url))
                 },
             )
-        }
-    }
-}
-
-@Composable
-private fun BrowserMediaBar(
-    media: DetectedPageMedia,
-    onMediaCommand: (MediaCommand) -> Unit,
-    onOpenInPlayer: (String?) -> Unit,
-) {
-    // Default to the highest-ranked source; preserve a manual pick while it remains in media.sources.
-    var manualSelectedUrl by remember { mutableStateOf<String?>(null) }
-    val activeSource =
-        media.sources.firstOrNull { it.url == manualSelectedUrl }
-            ?: media.sources.firstOrNull()
-    val targetUrl = activeSource?.url ?: media.directUrl
-    val activeLabel = activeSource?.label
-
-    Surface(
-        color = BrowserColors.surface,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (media.hasVideo) {
-                TextButton(onClick = { onMediaCommand(MediaCommand.Skip(-10)) }) {
-                    Text(
-                        text = stringResource(R.string.webbrowser_media_rewind_10s),
-                        color = BrowserColors.text,
-                    )
-                }
-                Button(
-                    onClick = {
-                        onMediaCommand(if (media.paused) MediaCommand.Play else MediaCommand.Pause)
-                    },
-                    colors =
-                        ButtonDefaults.buttonColors(
-                            containerColor = BrowserColors.surfaceAlt,
-                            contentColor = BrowserColors.text,
-                        ),
-                ) {
-                    Text(
-                        text =
-                            stringResource(
-                                if (media.paused) R.string.webbrowser_media_play else R.string.webbrowser_media_pause,
-                            ),
-                    )
-                }
-                TextButton(onClick = { onMediaCommand(MediaCommand.Skip(10)) }) {
-                    Text(
-                        text = stringResource(R.string.webbrowser_media_forward_10s),
-                        color = BrowserColors.text,
-                    )
-                }
-                TextButton(onClick = { onMediaCommand(MediaCommand.ToggleMute) }) {
-                    Text(
-                        text =
-                            stringResource(
-                                if (media.muted) R.string.webbrowser_media_unmute else R.string.webbrowser_media_mute,
-                            ),
-                        color = BrowserColors.textSecondary,
-                    )
-                }
-                if (media.durationSec > 0.0) {
-                    Text(
-                        text =
-                            stringResource(
-                                R.string.webbrowser_media_time_format,
-                                BrowserMediaDetector.formatMediaTime(media.currentTimeSec),
-                                BrowserMediaDetector.formatMediaTime(media.durationSec),
-                            ),
-                        color = BrowserColors.textSecondary,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            if (media.isPlayableInNativePlayer && media.sources.size > 1) {
-                val currentIdx = media.sources.indexOfFirst { it.url == targetUrl }.coerceAtLeast(0)
-                val chipLabel = activeLabel ?: stringResource(R.string.webbrowser_btn_switch_quality)
-                Button(
-                    onClick = {
-                        val nextIdx = (currentIdx + 1) % media.sources.size
-                        manualSelectedUrl = media.sources[nextIdx].url
-                    },
-                    colors =
-                        ButtonDefaults.buttonColors(
-                            containerColor = BrowserColors.surfaceAlt,
-                            contentColor = BrowserColors.text,
-                        ),
-                ) {
-                    Text(text = chipLabel)
-                }
-            }
-
-            Button(
-                onClick = { onOpenInPlayer(targetUrl) },
-                colors =
-                    ButtonDefaults.buttonColors(
-                        containerColor = if (media.isPlayableInNativePlayer) BrowserColors.accent else BrowserColors.surfaceAlt,
-                        contentColor = if (media.isPlayableInNativePlayer) BrowserColors.text else BrowserColors.textSecondary,
-                    ),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = null,
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                val buttonText =
-                    if (media.isPlayableInNativePlayer && activeLabel != null && media.sources.size <= 1) {
-                        stringResource(R.string.webbrowser_btn_open_in_player_quality, activeLabel)
-                    } else {
-                        stringResource(R.string.webbrowser_btn_open_in_player)
-                    }
-                Text(text = buttonText)
-            }
         }
     }
 }
@@ -780,7 +482,7 @@ fun WebBrowserScreenPreview() {
                     bookmarks = listOf(),
                 ),
             mediaCommands = MutableSharedFlow(),
-            browserController = null,
+            geckoSession = null,
             onEvent = {},
             updateWebViewState = { _, _, _, _, _, _, _, _ -> },
         )
@@ -809,7 +511,7 @@ fun WebBrowserScreenPreviewWithShortcuts() {
                         ),
                 ),
             mediaCommands = MutableSharedFlow(),
-            browserController = null,
+            geckoSession = null,
             onEvent = {},
             updateWebViewState = { _, _, _, _, _, _, _, _ -> },
         )

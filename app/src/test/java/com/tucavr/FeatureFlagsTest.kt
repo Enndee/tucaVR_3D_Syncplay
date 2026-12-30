@@ -11,6 +11,12 @@ import org.junit.Test
  */
 class FeatureFlagsTest {
     @Test
+    fun `movie refresh matching is opt-in with a stable preference key`() {
+        assertEquals("auto_refresh_rate", FeatureFlags.Flag.AUTO_REFRESH_RATE.key)
+        org.junit.Assert.assertFalse(FeatureFlags.Flag.AUTO_REFRESH_RATE.defaultEnabled)
+    }
+
+    @Test
     fun `all feature flag keys are unique and non-empty`() {
         val flags = FeatureFlags.Flag.values()
         val keys = flags.map { it.key }
@@ -65,7 +71,5 @@ class FeatureFlagsTest {
 
         // Hand tracking habilitado por padrão
         assertTrue("HAND_TRACKING deve vir habilitado por padrão", FeatureFlags.Flag.HAND_TRACKING.defaultEnabled)
-
-        assertTrue("DIRECT_VIDEO_LAYER must be on by default", FeatureFlags.Flag.DIRECT_VIDEO_LAYER.defaultEnabled)
     }
 }

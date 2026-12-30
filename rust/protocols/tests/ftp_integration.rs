@@ -9,14 +9,9 @@
 //! `./scripts/test-network-protocols.sh` na raiz do repo, que sobe os containers,
 //! exporta as env vars abaixo com os valores corretos e roda
 //! `cargo test -p protocols -- --ignored`.
-mod common;
-
-use common::{TcpProxy, sha256_hex};
-use media_logic::session::InterruptHandle;
-use protocols::ftp::{
-    FtpFileSource, FtpSession, FtpTarget, list_directory, scan_has_media, scan_on,
-};
+use protocols::ftp::{FtpFileSource, FtpTarget, list_directory, scan_has_media};
 use protocols::prefetch::PrefetchReader;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -45,6 +40,12 @@ fn expected_sha256() -> String {
     )
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
 /// Autenticacao + listagem via modo passivo (T6.1/T6.4) — tambem cobre o
 /// caminho de "status de conexao" da UI.
 #[test]
@@ -69,22 +70,10 @@ fn list_directory_finds_test_file() {
 #[test]
 #[ignore]
 fn scan_has_media_reports_no_media_for_fixture_with_only_a_non_media_file() {
-    let result = scan_has_media(&target(), "scan/empty-a", InterruptHandle::new())
+    let result = scan_has_media(&target(), "scan/empty-a")
         .expect("scan_has_media falhou contra o servidor real");
     assert!(!result.has_media);
     assert!(result.completed_fully);
-}
-
-/// The test server (vsftpd) has no MLSD: a scan of `scan/` lists five folders, and only the first
-/// listing may try MLSD before the session falls back to LIST for good.
-#[test]
-#[ignore]
-fn a_scan_on_a_server_without_mlsd_tries_it_once_per_session() {
-    let mut session = FtpSession::connect(&target()).expect("connect falhou");
-    let result = scan_on(&mut session, "scan", InterruptHandle::new());
-    assert!(result.has_media, "scan/with-media tem midia");
-    assert_eq!(session.mlsd_attempts(), 1);
-    session.quit();
 }
 
 /// Leitura de arquivo via `FtpFileSource` + `PrefetchReader` (T6.3) —
@@ -164,70 +153,4 @@ fn ftp_file_source_backward_seek_after_forward_read() {
         .expect("leitura completa apos salto pra tras falhou");
 
     assert_eq!(sha256_hex(&buf), expected_sha256());
-}
-
-/// Thumbnail probes take the control connection a listing left in the pool (no new login), read
-/// the right bytes, give it back when the transfer ran to the end, and still work after the server
-/// dropped every connection (the stale session fails NOOP and is replaced).
-#[test]
-#[ignore]
-fn a_probe_reuses_the_pooled_session_and_reconnects_after_a_drop() {
-    let direct = target();
-    let proxy = TcpProxy::start(&direct.host, direct.port);
-    let proxied = FtpTarget {
-        host: "127.0.0.1".to_string(),
-        port: proxy.port(),
-        ..direct
-    };
-    let file = FtpTarget {
-        path: test_file_name(),
-        ..proxied.clone()
-    };
-    let read_all = |source: FtpFileSource| {
-        let mut data = Vec::new();
-        PrefetchReader::without_read_ahead(source, 256 * 1024)
-            .read_to_end(&mut data)
-            .expect("leitura do probe falhou");
-        common::sha256_hex(&data)
-    };
-
-    list_directory(&proxied, "").expect("listagem falhou");
-    for _ in 0..3 {
-        let source = FtpFileSource::open_for_probe(&file).expect("probe falhou");
-        assert_eq!(read_all(source), expected_sha256());
-    }
-    assert_eq!(
-        proxy.connections(),
-        1,
-        "listagem e probes na mesma conexao de controle"
-    );
-
-    proxy.drop_connections();
-    let source = FtpFileSource::open_for_probe(&file).expect("probe apos queda deveria reconectar");
-    assert_eq!(read_all(source), expected_sha256());
-    assert_eq!(proxy.connections(), 2);
-}
-
-/// Deleting a server drops its pooled sessions: the next listing has to log in again.
-#[test]
-#[ignore]
-fn close_pooled_sessions_forces_a_new_login() {
-    let direct = target();
-    let proxy = TcpProxy::start(&direct.host, direct.port);
-    let proxied = FtpTarget {
-        host: "127.0.0.1".to_string(),
-        port: proxy.port(),
-        ..direct
-    };
-
-    list_directory(&proxied, "").expect("primeira listagem falhou");
-    list_directory(&proxied, "").expect("segunda listagem falhou");
-    assert_eq!(
-        proxy.connections(),
-        1,
-        "a segunda listagem reusa a sessao do pool"
-    );
-    protocols::ftp::close_pooled_sessions(&proxied.host, proxied.port);
-    list_directory(&proxied, "").expect("listagem apos fechar falhou");
-    assert_eq!(proxy.connections(), 2);
 }

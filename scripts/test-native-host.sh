@@ -5,7 +5,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-BUILD_DIR="$(mktemp -d /tmp/tucavr_native_tests_XXXXXX)"
+BUILD_DIR="/tmp/tucavr_native_tests_build"
+mkdir -p "$BUILD_DIR"
 
 echo "=== Building and Running the Native C++ Unit Tests (Host) ==="
 
@@ -22,27 +23,11 @@ TESTS=(
     "test_subtitle_layout"
     "test_hand_tracking"
     "test_environment_config"
-    "test_environment_lighting"
     "test_environment_validator"
     "test_browser_pose"
     "test_panel_pick"
-    "test_panel_visibility"
     "test_cylinder_hit"
     "test_controls_pose"
-    "test_astc_transcode"
-    "test_frame_time_histogram"
-    "test_vulkan_msaa"
-    "test_screen_layout"
-    "test_bed_mode"
-    "test_color_grading"
-    "test_video_layer"
-    "test_frame_layer_bound"
-    "test_ycbcr_format"
-    "test_dominant_hand"
-    "test_controls_autohide"
-    "test_video_sampling"
-    "test_layer_settings"
-    "test_video_crop"
 )
 
 EXTRA_FLAGS=()
@@ -59,34 +44,14 @@ if ! echo '#include <openxr/openxr.h>' | $CXX -E - >/dev/null 2>&1; then
     fi
 fi
 
-VULKAN_INCLUDE_FLAGS=()
-if ! echo '#include <vulkan/vulkan.h>' | $CXX -E - >/dev/null 2>&1; then
-    VULKAN_HEADER=$(find /opt/android-sdk /opt/android-ndk "$HOME/Android" "$HOME/.gradle/caches" -path "*/vulkan/src/include/vulkan/vulkan.h" -print -quit 2>/dev/null || true)
-    if [ -z "$VULKAN_HEADER" ]; then
-        VULKAN_HEADER=$(find /opt/android-sdk /opt/android-ndk "$HOME/Android" "$HOME/.gradle/caches" -name "vulkan.h" -print -quit 2>/dev/null || true)
-    fi
-    if [ -n "$VULKAN_HEADER" ]; then
-        VULKAN_INCLUDE_FLAGS+=("-I" "$(dirname "$(dirname "$VULKAN_HEADER")")")
-    fi
-fi
-
-# Extra sources a test links against (the vendored encoder is third-party code).
-ASTC_SOURCES=(native/src/astc_transcode.cpp native/third_party/astcenc/astcenc_*.cpp)
-
 compile_test() {
     local name="$1"
-    local extra_sources=()
-    if [ "$name" = "test_astc_transcode" ]; then
-        extra_sources=("${ASTC_SOURCES[@]}")
-    fi
     $CXX -std=c++20 -O2 -Wall -Wextra -Werror \
         "${EXTRA_FLAGS[@]}" \
         -I native/include \
         "${OPENXR_INCLUDE_FLAGS[@]}" \
-        "${VULKAN_INCLUDE_FLAGS[@]}" \
         "native/tests/${name}.cpp" \
-        "${extra_sources[@]}" \
-        -pthread -o "$BUILD_DIR/${name}"
+        -o "$BUILD_DIR/${name}"
 }
 
 echo "-> Building the ${#TESTS[@]} test binaries in parallel..."

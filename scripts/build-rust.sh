@@ -171,34 +171,28 @@ if ! ls "$FFMPEG_MAKER_DIR"/build/ffmpeg/arm64-v8a/lib/*.so > /dev/null 2>&1; th
     echo "   Run ./scripts/setup-deps.sh and compile FFmpeg (see the README)." >&2
     exit 1
 fi
-
-# Ensure pkg-config files reflect the current path (handles moved or renamed repos)
-for pc in "$FFMPEG_MAKER_DIR"/build/ffmpeg/arm64-v8a/lib/pkgconfig/*.pc; do
-    [[ -f "$pc" && -w "$pc" ]] || continue
-    sed -i \
-        -e "s|^prefix=.*|prefix=$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a|" \
-        -e 's|^libdir=.*|libdir=${prefix}/lib|' \
-        -e 's|^includedir=.*|includedir=${prefix}/include|' \
-        "$pc"
-done
-
-export PKG_CONFIG_PATH="$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a/lib/pkgconfig"
+if [[ -n "${TUCAVR_FFMPEG_PKG_CONFIG_DIR:-}" ]]; then
+    if [[ "$TUCAVR_FFMPEG_PKG_CONFIG_DIR" != /* || ! -d "$TUCAVR_FFMPEG_PKG_CONFIG_DIR" ]]; then
+        echo "FFmpeg pkg-config overlay must be an existing absolute Linux directory." >&2
+        exit 1
+    fi
+    for module in avcodec avdevice avfilter avformat avutil swresample swscale; do
+        if [[ ! -s "$TUCAVR_FFMPEG_PKG_CONFIG_DIR/lib${module}.pc" ]]; then
+            echo "FFmpeg pkg-config overlay is missing lib${module}.pc." >&2
+            exit 1
+        fi
+    done
+    export PKG_CONFIG_LIBDIR="$TUCAVR_FFMPEG_PKG_CONFIG_DIR"
+    export PKG_CONFIG_PATH="$TUCAVR_FFMPEG_PKG_CONFIG_DIR"
+else
+    export PKG_CONFIG_PATH="$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a/lib/pkgconfig"
+fi
 export BINDGEN_EXTRA_CLANG_ARGS="-I$FFMPEG_MAKER_DIR/output/include/arm64-v8a -I$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include --sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
 cd rust
 cargo ndk -t aarch64-linux-android -P 26 -o ../app/src/main/jniLibs build --release --locked
 
-for ffmpeg_lib in libavcodec.so libavformat.so libavutil.so libswresample.so libswscale.so; do
-    if [[ -f "$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a/lib/$ffmpeg_lib" ]]; then
-        copy_if_changed \
-            "$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a/lib/$ffmpeg_lib" \
-            "../app/src/main/jniLibs/arm64-v8a/$ffmpeg_lib"
-    fi
-done
-rm -f \
-    ../app/src/main/jniLibs/arm64-v8a/libavdevice.so \
-    ../app/src/main/jniLibs/arm64-v8a/libavfilter.so \
-    ../app/src/main/jniLibs/arm64-v8a/libpostproc.so
+copy_all_if_changed "$FFMPEG_MAKER_DIR/build/ffmpeg/arm64-v8a/lib" "../app/src/main/jniLibs/arm64-v8a" "*.so"
 
 mkdir -p "$ROOT_DIR/rust/target/aarch64-linux-android/release"
 if [[ -f "$ROOT_DIR/app/src/main/jniLibs/arm64-v8a/libbridge.so" ]]; then

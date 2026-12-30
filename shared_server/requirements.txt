@@ -1,0 +1,5 @@
+# Runtime dependencies for the Windows 3D Syncplay server
+sounddevice>=0.5
+cffi>=1.16
+# Optional: PyInstaller for building tucaVR-3D-Syncplay-Server.exe
+# pyinstaller>=6.0

@@ -27,7 +27,6 @@
 #include <string>
 #include "debug_stats.h"
 #include "screen_mode.h"
-#include "dominant_hand.h"
 
 static char g_sessionId[32] = "--------";
 static std::mutex g_sessionIdMutex;
@@ -58,8 +57,24 @@ static inline void get_current_session_id(char* out, size_t maxLen) {
 extern "C" {
     extern void set_session_id(const char* session_id);
     extern void start_video_playback(const char* path, float startTimeSec);
+    extern int64_t start_video_playback_paused(const char* path);
+    extern int64_t start_video_playback_silent(const char* path);
+    extern int32_t paused_open_status(int64_t request);
+    extern void pause_preloaded(int64_t request);
+    extern void authorize_preloaded(int64_t request);
     extern void stop_video_playback();
+    extern int32_t encoded_audio_export_status();
     extern void toggle_play_pause();
+    extern int32_t sync_apply_state(const char* path, double position, int32_t playing, int32_t allow_seek);
+    extern int32_t sync_apply_preloaded_state(const char*, double, int32_t, int32_t, int64_t);
+    extern int32_t sync_barrier_seek(const char*, double, int64_t);
+    extern double sync_barrier_landing(const char*, int64_t);
+    extern int32_t sync_barrier_landing_status(const char*, int64_t);
+    extern int sync_diagnostics_start(const char* path);
+    extern void sync_diagnostics_path(int32_t code, int32_t value);
+    extern int32_t sync_calibration_step(int32_t direction);
+    extern int32_t sync_calibration_set(int32_t offset_ms);
+    extern void set_local_mute_during_avr(int32_t enabled);
     extern void on_app_focus_lost();
     extern void on_app_focus_gained();
     extern AHardwareBuffer* get_current_video_frame();
@@ -108,7 +123,6 @@ extern "C" {
     extern char* probe_http_url(const char* url);
     extern void free_rust_string(char* ptr);
     extern char* take_last_playback_error();
-    extern void request_audio_reopen();
 
     // T6.4: FTP — mesmo padrao de start_smb_playback/smb_list_directory
     // (credenciais como parametros separados, nunca uma URI unica cruzando
@@ -225,11 +239,9 @@ extern "C" {
     extern uint32_t get_3d_mode();
     extern void set_3d_mode(uint32_t mode);
     extern void set_screen_mode_override(int32_t mode);
+    extern int32_t detect_filename_screen_mode(const char* name);
     extern uint32_t toggle_swap_eyes();
     extern uint32_t get_swap_eyes();
-    extern uint32_t toggle_mono_view();
-    extern uint32_t get_mono_view();
-    extern uint32_t consume_initial_orientation(float* yaw, float* pitch, float* roll);
 
     // Bug de auto-hide durante digitacao no teclado nativo — ver comentario
     // completo em rust/bridge/src/lib.rs junto de KEYBOARD_ACTIVE.
@@ -307,10 +319,8 @@ extern "C" {
     extern float get_last_av_drift_ms();
     extern uint32_t get_foveation_enabled();
     extern uint32_t get_audio_track_count();
-    extern uint32_t get_audio_track_index();
     extern int32_t get_subtitle_track();
     extern int64_t get_subtitle_offset_ms();
-    extern void set_network_connect_timeout_secs(uint32_t secs);
 }
 
 // Debug: dump do olho esquerdo pra PPM sob demanda (ver nativeRequestFrameCapture)
@@ -356,8 +366,8 @@ Java_com_tucavr_VRActivity_nativeSetScrubOverlayVisible(JNIEnv* env, jobject thi
 }
 
 // Fase 0.3 Seção 8: Fotos 360° e 3D estéreo (stubs para GLES)
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeLoadPhotoBitmap(JNIEnv*, jobject, jobject, jint) { return JNI_FALSE; }
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeLoadPhoto(JNIEnv*, jobject, jbyteArray, jint, jint, jint) {}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeClearPhoto(JNIEnv*, jobject) {}
@@ -378,7 +388,6 @@ static std::atomic<bool> g_stopVideoRequested{false};
 static std::atomic<bool> g_modalPanelActive{false};
 static std::atomic<bool> g_modalPanelShowRequested{false};
 static std::atomic<bool> g_modalPanelHideRequested{false};
-static std::atomic<int32_t> g_dominantHandMode{0};
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeStopVideo(JNIEnv* env, jobject thiz) {
@@ -430,12 +439,6 @@ Java_com_tucavr_VRActivity_nativeSetByButtonAsBack(JNIEnv*, jobject, jboolean) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetHoverHapticsEnabled(JNIEnv*, jobject, jboolean) {}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetDirectVideoLayerEnabled(JNIEnv*, jobject, jboolean) {}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetIntroActive(JNIEnv*, jobject, jboolean) {}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeRequestFrameCapture(JNIEnv* env, jobject thiz, jstring path) {
@@ -515,6 +518,33 @@ Java_com_tucavr_VRActivity_nativePlayVideo(JNIEnv* env, jobject thiz, jstring pa
     g_newVideoSessionRequested.store(true);
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_tucavr_VRActivity_nativePlayVideoPausedMode(JNIEnv* env, jobject, jstring path, jboolean silent) {
+    if (!path) return 0;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return 0;
+    const auto request = silent ? start_video_playback_silent(value) : start_video_playback_paused(value);
+    env->ReleaseStringUTFChars(path, value);
+    g_requestControlsPanelVisible.store(true);
+    g_newVideoSessionRequested.store(true);
+    return static_cast<jlong>(request);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativePausedOpenStatus(JNIEnv*, jobject, jlong request) {
+    return paused_open_status(static_cast<int64_t>(request));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativePausePreloaded(JNIEnv*, jobject, jlong request) {
+    pause_preloaded(static_cast<int64_t>(request));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeAuthorizePreloaded(JNIEnv*, jobject, jlong request) {
+    authorize_preloaded(static_cast<int64_t>(request));
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeTogglePlayPause(JNIEnv* env, jobject thiz) {
     toggle_play_pause();
@@ -535,14 +565,126 @@ Java_com_tucavr_VRActivity_nativeTakeLastPlaybackError(JNIEnv* env, jobject thiz
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeRequestAudioReopen(JNIEnv* env, jobject thiz) {
-    request_audio_reopen();
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSeekVideo(JNIEnv* env, jobject thiz, jfloat positionSeconds) {
     seek_video_playback(positionSeconds);
     g_requestControlsPanelVisible.store(true);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncCalibrationStep(JNIEnv*, jobject, jint direction) {
+    return sync_calibration_step(direction);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncCalibrationSet(JNIEnv*, jobject, jint offsetMs) {
+    return sync_calibration_set(offsetMs);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetSyncCalibrationMode(JNIEnv*, jobject, jboolean enabled) {
+    (void)enabled;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetLocalMuteDuringAvr(JNIEnv*, jobject, jboolean enabled) {
+    set_local_mute_during_avr(enabled == JNI_TRUE ? 1 : 0);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeStartSyncDiagnostics(JNIEnv* env, jobject, jstring path) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    const int result = sync_diagnostics_start(value);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeEncodedAudioExportStatus(JNIEnv*, jobject) {
+    return encoded_audio_export_status();
+}
+
+#include "route_mute_status_jni.h"
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeConfigurePostSeekLabAudio(JNIEnv* env, jobject, jstring path, jstring address, jstring token, jlong epoch, jstring session, jstring source, jstring mediaId, jlong mediaGeneration, jint streamIndex) { return configureLabAudio(env, path, address, token, epoch, session, source, mediaId, mediaGeneration, streamIndex, true); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeAttachLabAudio(JNIEnv* env, jobject, jstring path, jlong request) { return attachLabAudio(env, path, request); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeArmLiveRouteMute(JNIEnv* env, jobject, jstring path, jlong request, jlong epoch, jstring session, jstring source) { return armLiveRouteMute(env, path, request, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeLiveRouteMuteConfirmed(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return routeMuteCallbackStatus(env, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeLiveRouteMuteArmed(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return routeMuteCallbackStatus(env, epoch, session, source, true); }
+extern "C" void cancel_lab_audio();
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeCancelLabAudio(JNIEnv*, jobject) { cancel_lab_audio(); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeReleaseRouteMuteAfterRemoteStop(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) { return releaseRouteMuteAfterRemoteStop(env, epoch, session, source); }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeConfigureLabAudio(JNIEnv* env, jobject, jstring path, jstring address, jstring token, jlong epoch, jstring session, jstring source, jstring mediaId, jlong mediaGeneration, jint streamIndex) {
+    return configureLabAudio(env, path, address, token, epoch, session, source, mediaId, mediaGeneration, streamIndex);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeRouteMuteCallbackStatus(JNIEnv* env, jobject, jlong epoch, jstring session, jstring source) {
+    return routeMuteCallbackStatus(env, epoch, session, source);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncApplyStateMode(JNIEnv* env, jobject, jstring path, jdouble position,
+                                                    jboolean playing, jint allowSeek) {
+    if (!path) { sync_diagnostics_path(210, 0); return -1; }
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) { sync_diagnostics_path(211, 0); return -1; }
+    const int result = sync_apply_state(value, position, playing, allowSeek);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeSyncApplyPreloadedState(JNIEnv* env, jobject, jstring path, jdouble position,
+                                                         jboolean playing, jboolean allowSeek, jlong request) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    const int result = sync_apply_preloaded_state(value, position, playing, allowSeek, static_cast<int64_t>(request));
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierSeek(JNIEnv* env, jobject, jstring path, jdouble position, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    int result = sync_barrier_seek(value, position, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+extern "C" JNIEXPORT jdouble JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierLanding(JNIEnv* env, jobject, jstring path, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    double result = sync_barrier_landing(value, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeBarrierLandingStatus(JNIEnv* env, jobject, jstring path, jlong id) {
+    if (!path) return -1;
+    const char* value = env->GetStringUTFChars(path, nullptr);
+    if (!value) return -1;
+    int result = sync_barrier_landing_status(value, id);
+    env->ReleaseStringUTFChars(path, value);
+    return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSyncDiagnostic(JNIEnv*, jobject, jint code, jint value) {
+    sync_diagnostics_path(code, value);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -578,6 +720,16 @@ Java_com_tucavr_VRActivity_nativeSetScreenMode(JNIEnv* env, jobject thiz, jint m
     set_3d_mode((uint32_t)mode);
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_tucavr_VRActivity_nativeDetectFilenameScreenMode(JNIEnv* env, jobject, jstring name) {
+    if (!name) return -1;
+    const char* chars = env->GetStringUTFChars(name, nullptr);
+    if (!chars) return -1;
+    int32_t mode = detect_filename_screen_mode(chars);
+    env->ReleaseStringUTFChars(name, chars);
+    return mode;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetScreenModeOverride(JNIEnv* env, jobject thiz, jint mode) {
     set_screen_mode_override((int32_t)mode);
@@ -591,24 +743,9 @@ Java_com_tucavr_VRActivity_nativeToggleSwapEyes(JNIEnv* env, jobject thiz) {
     return (jint)toggle_swap_eyes();
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
+extern "C" JNIEXPORT jint JNICALL
 Java_com_tucavr_VRActivity_nativeGetSwapEyes(JNIEnv* env, jobject thiz) {
-    return (jboolean)(get_swap_eyes() != 0);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeToggleMonoView(JNIEnv* env, jobject thiz) {
-    return (jboolean)(toggle_mono_view() != 0);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeGetMonoView(JNIEnv* env, jobject thiz) {
-    return (jboolean)(get_mono_view() != 0);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetFisheyeFov(JNIEnv* env, jobject thiz, jint fov) {
-    // No-op in frozen GLES fallback backend
+    return (jint)get_swap_eyes();
 }
 
 // Bug de auto-hide durante digitacao — ver KEYBOARD_ACTIVE em
@@ -627,6 +764,12 @@ Java_com_tucavr_VRActivity_nativeSetFoveationEnabled(JNIEnv* env, jobject thiz, 
 extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetFoveationMode(JNIEnv* env, jobject thiz, jint mode) {
     set_foveation_mode(static_cast<uint32_t>(mode));
+}
+
+extern "C" void set_auto_refresh_rate(uint32_t enabled);
+extern "C" JNIEXPORT void JNICALL
+Java_com_tucavr_VRActivity_nativeSetAutoRefreshRate(JNIEnv*, jobject, jboolean enabled) {
+    set_auto_refresh_rate(enabled ? 1 : 0);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -734,44 +877,9 @@ Java_com_tucavr_VRActivity_nativeResetScreenPosition(JNIEnv* env, jobject thiz) 
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetBedMode(JNIEnv* env, jobject thiz, jboolean enabled) {
-    // No-op em GLES
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_tucavr_VRActivity_nativeGetBedMode(JNIEnv* env, jobject thiz) {
-    return JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetDominantHand(JNIEnv*, jobject, jint mode) {
-    g_dominantHandMode.store(static_cast<int32_t>(vrplayer::SanitizeDominantHandMode(static_cast<int32_t>(mode))));
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetNetworkConnectTimeoutSecs(JNIEnv*, jobject, jint secs) {
-    set_network_connect_timeout_secs(static_cast<uint32_t>(secs < 0 ? 0 : secs));
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeRecenter(JNIEnv* env, jobject thiz) {
-    // No-op em GLES
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_tucavr_VRActivity_nativeSetScreenTransform(
     JNIEnv* env, jobject thiz, jfloat posX, jfloat posY, jfloat posZ, jfloat scaleX, jfloat scaleY) {
     // No-op em GLES
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_tucavr_VRActivity_nativeSetScreenCurvature(JNIEnv* env, jobject thiz, jfloat curvature) {
-    // No-op em GLES
-}
-
-extern "C" JNIEXPORT jfloat JNICALL
-Java_com_tucavr_VRActivity_nativeGetScreenCurvature(JNIEnv* env, jobject thiz) {
-    return 0.0f;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -2392,9 +2500,7 @@ public:
         bool currTrigger = in.LeftRemoteIndexClick || in.RightRemoteIndexClick || (in.AllButtons & OVRFW::ovrApplFrameIn::kTrigger) != 0;
 
         // --- RAYCAST FOR UI TOUCH (T4.1) ---
-        bool useLeft = vrplayer::ShouldUseLeftPointer(
-            vrplayer::SanitizeDominantHandMode(g_dominantHandMode.load()), in.LeftRemoteTracked, in.RightRemoteTracked,
-            in.LeftRemoteIndexTrigger > 0.1f || in.LeftRemoteIndexClick);
+        bool useLeft = in.LeftRemoteTracked && (!in.RightRemoteTracked || in.LeftRemoteIndexTrigger > 0.1f || in.LeftRemoteIndexClick);
         OVR::Vector3f rayOrigin = useLeft ? in.LeftRemotePointPose.Translation : in.RightRemotePointPose.Translation;
         OVR::Vector3f rawRayDir = (useLeft ? in.LeftRemotePointPose.Rotation : in.RightRemotePointPose.Rotation) * OVR::Vector3f(0.0f, 0.0f, -1.0f);
 
@@ -2470,18 +2576,6 @@ public:
                 m_uPolar180, m_swapEyesF);
         }
 
-        {
-            float initYaw = 0.0f;
-            float initPitch = 0.0f;
-            float initRoll = 0.0f;
-            if (consume_initial_orientation(&initYaw, &initPitch, &initRoll) != 0) {
-                // Aplica rotacao de yaw apenas a esfera de video. Pitch e roll sao ignorados
-                // para manter o horizonte nivelado e prevenir enjoo em VR.
-                m_videoSphereYawOffset = -initYaw;
-                LOGI("VRPlayerApp: Applied initial sphere orientation from metadata (yaw=%.2f rad)", initYaw);
-            }
-        }
-
         // T2.6: a esfera acompanha a TRANSLACAO da cabeca (o usuario sempre
         // fica no centro dela) mas NAO a rotacao — a rotacao "de olhar ao
         // redor" ja acontece de graca via viewProjection[eye] em
@@ -2493,8 +2587,7 @@ public:
         // "dentro" da esfera mesmo andando fisicamente no espaco do
         // Guardian) importa. `m_sceneYawOffset` e o unico ajuste manual de
         // rotacao, aplicado so pelo recenter (T4.3, abaixo).
-        const float sphereYaw = m_sceneYawOffset + (IsSphereMode(m_screenMode) ? m_videoSphereYawOffset : 0.0f);
-        m_sphereTransform = OVR::Matrix4f::Translation(in.HeadPose.Translation) * OVR::Matrix4f::RotationY(sphereYaw);
+        m_sphereTransform = OVR::Matrix4f::Translation(in.HeadPose.Translation) * OVR::Matrix4f::RotationY(m_sceneYawOffset);
 
         // Tela de video (usada apenas para detectar "apontando para a tela" -> mostra controles)
         OVR::Vector3f worldScreenPos = m_sceneTranslationOffset + OVR::Matrix4f::RotationY(m_sceneYawOffset).Transform(m_screenPosition);
@@ -2922,7 +3015,7 @@ public:
                 stats.spatialHeadTracking = (int)get_spatial_audio_head_tracking();
                 stats.playbackSpeed = get_playback_speed();
                 stats.audioVolume = get_video_volume();
-                stats.audioTrackIndex = (int)get_audio_track_index();
+                stats.audioTrackIndex = 0;
                 stats.audioTrackCount = (int)get_audio_track_count();
                 stats.subtitleTrackIndex = get_subtitle_track();
                 stats.subtitleOffsetMs = (int32_t)get_subtitle_offset_ms();
@@ -2998,7 +3091,17 @@ public:
                 const float kSeekJumpSeconds = 10.0f;
                 float target = m_lastKnownProgressCurrent + (leftStick.x > 0.0f ? kSeekJumpSeconds : -kSeekJumpSeconds);
                 target = std::max(0.0f, std::min(target, m_lastKnownProgressTotal));
-                seek_video_playback(target);
+                // Route controller seeks through the same shared/local policy as the panel.
+                const xrJava* java = GetContext();
+                JNIEnv* env = nullptr;
+                if (java && java->Vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env) {
+                    jclass cls = env->GetObjectClass(java->ActivityObject);
+                    if (cls) {
+                        jmethodID method = env->GetStaticMethodID(cls, "onNativeSeekRequested", "(Lcom/tucavr/VRActivity;F)V");
+                        if (method) env->CallStaticVoidMethod(cls, method, java->ActivityObject, target);
+                        env->DeleteLocalRef(cls);
+                    }
+                }
                 m_seekRepeatCooldown = 0.5f;
             }
         }
@@ -3138,18 +3241,14 @@ public:
         uint32_t seq = static_cast<uint32_t>(event >> 32);
         if (seq != m_feedbackSeq) {
             m_feedbackSeq = seq;
-            m_feedbackKind = static_cast<vrplayer::FeedbackKind>(event & 0xFFFFFFFFu);
+            m_feedbackKind = vrplayer::VisibleFeedbackKind(
+                static_cast<vrplayer::FeedbackKind>(event & 0xFFFFFFFFu));
             m_feedbackHoldTime = 0.0f;
         } else {
             m_feedbackHoldTime += deltaSeconds;
         }
-        // Pause fica parado na tela (nao desaparece sozinho) — so some quando um
-        // novo evento troca m_feedbackKind (ex: play). Play/seek continuam com
-        // hold+fade normal, sao acoes pontuais, nao um estado persistente.
         float feedbackTargetAlpha = 0.0f;
-        if (m_feedbackKind == vrplayer::FeedbackKind::Pause) {
-            feedbackTargetAlpha = 1.0f;
-        } else if (m_feedbackKind != vrplayer::FeedbackKind::None &&
+        if (m_feedbackKind != vrplayer::FeedbackKind::None &&
                    m_feedbackHoldTime < vrplayer::kFeedbackHoldSeconds) {
             feedbackTargetAlpha = 1.0f;
         }
@@ -3490,7 +3589,6 @@ private:
     float m_swapEyesF = 0.0f; // T1.5: espelha get_swap_eyes(), compartilhado pelos 2 programas estereo
     float m_sharpness = 0.5f; // uniform CAS: 0=mais leve (peak -8), 1=mais forte (peak -5). So usado se kSharpenEnabled.
     float m_sceneYawOffset = 0.0f; // T4.3: recenter — offset de yaw aplicado a cena
-    float m_videoSphereYawOffset = 0.0f; // Rotacao inicial da esfera extraida de metadados do container
     PFN_xrRequestDisplayRefreshRateFB m_pfnRequestDisplayRefreshRateFB = nullptr;
     uint32_t m_thermalLevel = 0;
     OVR::Vector3f m_sceneTranslationOffset = OVR::Vector3f(0.0f, 0.0f, 0.0f);

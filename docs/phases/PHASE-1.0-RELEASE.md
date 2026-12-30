@@ -84,11 +84,11 @@ Enable community localization contributions with CI verification and translator 
 
 ### Tasks
 
-- [ ] **T5.1** — Check the release build against the current [`VRC.Quest.*` requirements](https://developers.meta.com/horizon/resources/publish-quest-req) and record the results in `docs/HARDWARE-VALIDATION-CHECKLIST.md`
+- [ ] **T5.1** — Run Meta VRC Validator Tool locally and resolve warnings
 - [ ] **T5.2** — Configure release `AndroidManifest.xml` (VR-only flags, permission cleanup)
 - [ ] **T5.3** — APK size and binary optimization (strip symbols, enable ProGuard/R8)
 - [ ] **T5.4** — Store visual assets (app icon, banner, panoramic screenshots)
-- [x] **T5.5** — Privacy policy documentation (`docs/PRIVACY.md`; store-listing preparation notes in `docs/STORE-LISTING.md`)
+- [ ] **T5.5** — Privacy policy documentation
 - [ ] **T5.6** — Complete IARC age rating questionnaire
 
 ---
@@ -100,7 +100,7 @@ Enable community localization contributions with CI verification and translator 
 - [ ] **T6.1** — Credential storage security audit (`EncryptedSharedPreferences`, no plaintext passwords)
 - [ ] **T6.2** — Network TLS/SSL audit (valid certificate enforcement)
 - [ ] **T6.3** — Verify complete absence of telemetry or analytics tracking
-- [~] **T6.4** — Reach target unit test coverage (RNF-QUAL-001/002; Rust host crates `media-logic` 91.5% + `protocols` 70.1% / 80.3% combined enforced in CI via `cargo-llvm-cov`, Kotlin tracked separately)
+- [ ] **T6.4** — Reach target unit test coverage (RNF-QUAL-001/002)
 - [ ] **T6.5** — Fully green CI/CD build matrix
 - [ ] **T6.6** — Comprehensive structured logging audit
 

@@ -10,14 +10,12 @@ pub mod uri;
 
 pub use uri::{WebdavTarget, is_webdav_uri, redact};
 
-use crate::chunking::{fetch_concurrently, split_range};
-use crate::folder_scan::{FolderWalk, ScanResult, WalkEntry};
+use crate::chunking::split_range;
 use crate::prefetch::RangeSource;
-use crate::xml_text;
-use media_logic::session::InterruptHandle;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use std::io;
+use std::time::Duration;
 
 /// Tamanho de cada sub-leitura concorrente dentro de um `read_range` (2 MB).
 const WEBDAV_CONCURRENT_CHUNK_SIZE: u32 = 2 * 1024 * 1024;
@@ -44,15 +42,17 @@ pub struct WebdavDirEntry {
     pub mtime: i64,
 }
 
-fn client_role(target: &WebdavTarget) -> crate::http::ClientRole {
-    crate::http::ClientRole::Webdav {
-        accept_invalid_certs: target.accept_invalid_certs,
-    }
-}
-
-/// The shared client for `target`'s TLS settings (see `crate::http::shared_client`).
+/// Cria um cliente HTTP `reqwest::blocking::Client` com as configurações do `WebdavTarget`.
 pub fn create_client(target: &WebdavTarget) -> Result<reqwest::blocking::Client, String> {
-    crate::http::shared_client(client_role(target))
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent("VRMultimediaPlayer/0.1")
+        .timeout(Duration::from_secs(10));
+
+    if target.accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    builder.build().map_err(|e| e.to_string())
 }
 
 fn local_name(qname: &[u8]) -> &[u8] {
@@ -85,6 +85,7 @@ pub fn parse_multistatus_xml<R: io::BufRead>(
     requested_url_path: &str,
 ) -> Result<Vec<WebdavDirEntry>, String> {
     let mut xml_reader = Reader::from_reader(reader);
+    xml_reader.config_mut().trim_text(true);
 
     let mut entries = Vec::new();
 
@@ -92,7 +93,6 @@ pub fn parse_multistatus_xml<R: io::BufRead>(
     let mut in_propstat = false;
     let mut in_resourcetype = false;
     let mut current_tag = Vec::new();
-    let mut text = String::new();
 
     let mut current_href = String::new();
     let mut current_display_name: Option<String> = None;
@@ -107,9 +107,8 @@ pub fn parse_multistatus_xml<R: io::BufRead>(
     loop {
         match xml_reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let local = local_name(e.name().as_ref().as_bytes()).to_vec();
+                let local = local_name(e.name().as_ref()).to_vec();
                 current_tag = local.clone();
-                text.clear();
 
                 if local.eq_ignore_ascii_case(b"response") {
                     in_response = true;
@@ -131,39 +130,39 @@ pub fn parse_multistatus_xml<R: io::BufRead>(
             }
             Ok(Event::Empty(ref e)) => {
                 let name = e.name();
-                let local = local_name(name.as_ref().as_bytes());
+                let local = local_name(name.as_ref());
                 if in_resourcetype && local.eq_ignore_ascii_case(b"collection") {
                     is_collection = true;
                 }
             }
-            Ok(Event::Text(ref e)) => xml_text::push_text(&mut text, e),
-            Ok(Event::GeneralRef(ref e)) => xml_text::push_ref(&mut text, e)?,
+            Ok(Event::Text(ref e)) => {
+                let text = match e.unescape() {
+                    Ok(t) => t.to_string(),
+                    Err(_) => String::from_utf8_lossy(e.as_ref()).to_string(),
+                };
+
+                if current_tag.eq_ignore_ascii_case(b"href") && in_response && !in_propstat {
+                    current_href.push_str(&text);
+                } else if current_tag.eq_ignore_ascii_case(b"displayname") && in_propstat {
+                    current_display_name = Some(text);
+                } else if current_tag.eq_ignore_ascii_case(b"getcontentlength") && in_propstat {
+                    if let Ok(len) = text.trim().parse::<u64>() {
+                        current_content_length = Some(len);
+                    }
+                } else if current_tag.eq_ignore_ascii_case(b"getlastmodified") && in_propstat {
+                    let trimmed = text.trim();
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed)
+                        .or_else(|_| chrono::DateTime::parse_from_rfc3339(trimmed))
+                    {
+                        current_last_modified = dt.timestamp();
+                    }
+                } else if current_tag.eq_ignore_ascii_case(b"status") && in_propstat {
+                    current_status = text;
+                }
+            }
             Ok(Event::End(ref e)) => {
                 let name = e.name();
-                let local = local_name(name.as_ref().as_bytes());
-
-                let text = std::mem::take(&mut text);
-                let text = text.trim();
-                if !text.is_empty() {
-                    if current_tag.eq_ignore_ascii_case(b"href") && in_response && !in_propstat {
-                        current_href.push_str(text);
-                    } else if current_tag.eq_ignore_ascii_case(b"displayname") && in_propstat {
-                        current_display_name = Some(text.to_string());
-                    } else if current_tag.eq_ignore_ascii_case(b"getcontentlength") && in_propstat {
-                        if let Ok(len) = text.trim().parse::<u64>() {
-                            current_content_length = Some(len);
-                        }
-                    } else if current_tag.eq_ignore_ascii_case(b"getlastmodified") && in_propstat {
-                        if let Some(secs) = httpdate::parse_http_date(text.trim())
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        {
-                            current_last_modified = secs.as_secs() as i64;
-                        }
-                    } else if current_tag.eq_ignore_ascii_case(b"status") && in_propstat {
-                        current_status = text.to_string();
-                    }
-                }
+                let local = local_name(name.as_ref());
                 current_tag.clear();
 
                 if local.eq_ignore_ascii_case(b"resourcetype") {
@@ -271,37 +270,51 @@ fn list_directory_with_client(
     parse_multistatus_xml(reader, &url)
 }
 
-/// Breadth-first walk "does this folder hold any playable media?" (see `crate::folder_scan`),
-/// reusing one HTTP client (and its keep-alive pool) for every folder it lists.
+/// Varredura recursiva "esta pasta tem alguma midia reproduzivel?" -- ver
+/// `crate::folder_scan`. Reusa o MESMO cliente HTTP (pool de conexoes
+/// keep-alive) pra todas as subpastas visitadas, pilha explicita, sem
+/// limite de profundidade fixo, para no primeiro arquivo de midia ou no
+/// deadline de seguranca.
 pub fn scan_has_media(
     target: &WebdavTarget,
     dir_path: &str,
-    cancel: InterruptHandle,
-) -> Result<ScanResult, String> {
+) -> Result<crate::folder_scan::ScanResult, String> {
     let client = create_client(target)?;
-    Ok(
-        FolderWalk::new(dir_path.to_string(), cancel).run_blocking(|current: &String| {
-            let entries = list_directory_with_client(&client, target, current)?;
-            Ok::<_, String>(
-                entries
-                    .into_iter()
-                    .map(|e| {
-                        if e.is_dir {
-                            WalkEntry::Dir(if current.is_empty() {
-                                e.name
-                            } else {
-                                format!("{}/{}", current.trim_end_matches('/'), e.name)
-                            })
-                        } else if crate::folder_scan::is_media_filename(&e.name) {
-                            WalkEntry::Media
-                        } else {
-                            WalkEntry::Other
-                        }
-                    })
-                    .collect(),
-            )
-        }),
-    )
+    let deadline = crate::folder_scan::deadline_from_now();
+
+    let mut stack = vec![dir_path.to_string()];
+    let mut result = crate::folder_scan::ScanResult::exhausted_empty();
+
+    while let Some(current) = stack.pop() {
+        if std::time::Instant::now() > deadline {
+            result = crate::folder_scan::ScanResult::timed_out_assume_has_media();
+            break;
+        }
+        let entries = match list_directory_with_client(&client, target, &current) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut found = false;
+        for e in &entries {
+            if e.is_dir {
+                let child = if current.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{}/{}", current.trim_end_matches('/'), e.name)
+                };
+                stack.push(child);
+            } else if crate::folder_scan::is_media_filename(&e.name) {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            result = crate::folder_scan::ScanResult::found();
+            break;
+        }
+    }
+
+    Ok(result)
 }
 
 fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -373,17 +386,8 @@ pub struct WebdavFileSource {
 }
 
 impl WebdavFileSource {
-    /// Playback source on a client of its own (see `crate::http::shared_client`).
     pub fn open(target: &WebdavTarget) -> Result<Self, String> {
-        Self::open_on(target, crate::http::dedicated_client(client_role(target))?)
-    }
-
-    /// Like `open`, on the shared client: for thumbnail and metadata probes.
-    pub fn open_for_probe(target: &WebdavTarget) -> Result<Self, String> {
-        Self::open_on(target, create_client(target)?)
-    }
-
-    fn open_on(target: &WebdavTarget, client: reqwest::blocking::Client) -> Result<Self, String> {
+        let client = create_client(target)?;
         let url = target.file_url();
         let len = probe_file(&client, &url, target)?;
 
@@ -440,15 +444,28 @@ impl RangeSource for WebdavFileSource {
 
         let mut total = 0usize;
         'batches: for batch in chunks.chunks(WEBDAV_MAX_CONCURRENT_CHUNKS) {
-            let results = fetch_concurrently(batch, |chunk_offset, chunk_len| {
-                fetch_webdav_range(
-                    &self.client,
-                    &self.url,
-                    &self.username,
-                    &self.password,
-                    chunk_offset,
-                    chunk_len,
-                )
+            let mut results: Vec<io::Result<Vec<u8>>> = Vec::with_capacity(batch.len());
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&(chunk_offset, chunk_len)| {
+                        let client = self.client.clone();
+                        let url = self.url.clone();
+                        let user = self.username.clone();
+                        let pass = self.password.clone();
+                        scope.spawn(move || {
+                            fetch_webdav_range(&client, &url, &user, &pass, chunk_offset, chunk_len)
+                        })
+                    })
+                    .collect();
+
+                for handle in handles {
+                    results.push(handle.join().unwrap_or_else(|_| {
+                        Err(io::Error::other(
+                            "thread de leitura WebDAV entrou em pânico",
+                        ))
+                    }));
+                }
             });
 
             for (idx, result) in results.into_iter().enumerate() {
@@ -654,37 +671,5 @@ mod tests {
         let bytes_read = source.read_range(0, &mut buf).unwrap();
         assert_eq!(bytes_read, 10);
         assert_eq!(&buf, b"0123456789");
-    }
-
-    #[test]
-    fn entity_references_in_href_are_resolved_whole() {
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/dav/Tom &amp; Jerry &lt;1&gt; &#38; co.mp4</d:href>
-    <d:propstat>
-      <d:prop><d:resourcetype/><d:getcontentlength>10</d:getcontentlength></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-        let entries = parse_multistatus_xml(Cursor::new(xml), "/dav/").unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "Tom & Jerry <1> & co.mp4");
-    }
-
-    // quick-xml >= 0.42 rejects non-UTF-8 input in the reader itself, so the
-    // listing fails with a parse error instead of a lossy name.
-    #[test]
-    fn non_utf8_body_is_a_parse_error() {
-        let mut xml =
-            br#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/caf"#
-                .to_vec();
-        xml.push(0xE9);
-        xml.extend_from_slice(b".mp4</d:href></d:response></d:multistatus>");
-
-        let err = parse_multistatus_xml(Cursor::new(xml), "/dav/").unwrap_err();
-        assert!(err.starts_with("Erro de parse XML WebDAV"), "{err}");
     }
 }

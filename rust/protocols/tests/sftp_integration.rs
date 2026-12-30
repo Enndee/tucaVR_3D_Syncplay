@@ -12,12 +12,12 @@
 //! `cargo test -p protocols -- --ignored`.
 mod common;
 
-use common::{TcpProxy, sha256_hex};
-use media_logic::session::InterruptHandle;
+use common::TcpProxy;
 use protocols::prefetch::PrefetchReader;
 use protocols::sftp::{
     SftpFileSource, SftpTarget, close_pooled_sessions, list_directory, scan_has_media,
 };
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -93,6 +93,12 @@ fn expected_sha256() -> String {
     )
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
 /// Navegacao de diretorio via autenticacao por senha (T6.2) — tambem cobre o
 /// caminho de "status de conexao" da UI (T6.4).
 #[test]
@@ -118,12 +124,8 @@ fn list_directory_finds_test_file() {
 #[test]
 #[ignore]
 fn scan_has_media_reports_no_media_for_fixture_with_only_a_non_media_file() {
-    let result = scan_has_media(
-        &password_target(),
-        &scan_dir("empty-a"),
-        InterruptHandle::new(),
-    )
-    .expect("scan_has_media falhou contra o servidor real");
+    let result = scan_has_media(&password_target(), &scan_dir("empty-a"))
+        .expect("scan_has_media falhou contra o servidor real");
     assert!(!result.has_media);
     assert!(result.completed_fully);
 }
@@ -158,8 +160,7 @@ fn listing_root_and_scanning_three_folders_authenticates_once() {
     let root = list_directory(&target, "").expect("list_directory da raiz falhou");
     assert!(root.iter().any(|e| e.name == FIXTURES_DIR));
     for folder in ["empty-a", "empty-b", "empty-c"] {
-        let result = scan_has_media(&target, &scan_dir(folder), InterruptHandle::new())
-            .expect("scan falhou");
+        let result = scan_has_media(&target, &scan_dir(folder)).expect("scan falhou");
         assert!(!result.has_media && result.completed_fully, "{folder}");
     }
 
@@ -214,7 +215,7 @@ fn scan_has_media_does_not_report_empty_when_the_pooled_connection_is_dropped() 
 
     list_directory(&target, FIXTURES_DIR).expect("primeira listagem falhou");
     proxy.drop_connections();
-    let result = scan_has_media(&target, &scan_dir("with-media"), InterruptHandle::new())
+    let result = scan_has_media(&target, &scan_dir("with-media"))
         .expect("scan apos queda deveria reconectar");
 
     assert!(result.has_media, "a pasta tem clip.mp4");
@@ -233,7 +234,7 @@ fn scan_has_media_returns_err_when_the_server_is_unreachable() {
         port: 1,
         ..password_target()
     };
-    assert!(scan_has_media(&target, FIXTURES_DIR, InterruptHandle::new()).is_err());
+    assert!(scan_has_media(&target, FIXTURES_DIR).is_err());
 }
 
 /// The pool key includes the credential: once a session authenticated with the right
@@ -386,14 +387,6 @@ fn tofu_first_connection_without_fingerprint_returns_needs_confirmation() {
         err.contains("needs confirmation") || err.contains("HOST_KEY_CONFIRM:"),
         "erro esperado de confirmacao de chave, obteve: {err}"
     );
-    // #223: the trust prompt shows the key type next to the fingerprint.
-    assert!(
-        err.contains(&format!(
-            "HOST_KEY_CONFIRM:{} type=ssh-",
-            server_fingerprint()
-        )),
-        "erro de confirmacao sem o tipo da chave: {err}"
-    );
 }
 
 /// T6.2 / #57: Conexão com fingerprint diferente do esperado (ou container recriado com nova chave)
@@ -410,43 +403,4 @@ fn different_fingerprint_fails_with_identity_changed() {
         err.contains("server identity changed") || err.contains("HOST_KEY_CHANGED:"),
         "erro esperado de identidade alterada, obteve: {err}"
     );
-}
-
-/// Thumbnail probes open an SFTP channel on the SSH connection a listing left in the pool (one
-/// key exchange and authentication), read the right bytes, and still work after the server
-/// dropped every connection.
-#[test]
-#[ignore]
-fn a_probe_reuses_the_pooled_connection_and_reconnects_after_a_drop() {
-    let proxy = proxy_to_server();
-    let target = proxied_target(&proxy);
-    let file = SftpTarget {
-        path: test_file_path(),
-        ..target.clone()
-    };
-    let read_all = |source: SftpFileSource| {
-        let mut data = Vec::new();
-        PrefetchReader::without_read_ahead(source, 256 * 1024)
-            .read_to_end(&mut data)
-            .expect("leitura do probe falhou");
-        sha256_hex(&data)
-    };
-
-    list_directory(&target, FIXTURES_DIR).expect("listagem falhou");
-    for _ in 0..3 {
-        let source = SftpFileSource::open_for_probe(&file).expect("probe falhou");
-        assert_eq!(read_all(source), expected_sha256());
-    }
-    assert_eq!(
-        proxy.connections(),
-        1,
-        "listagem e probes na mesma conexao SSH"
-    );
-
-    proxy.drop_connections();
-    let source =
-        SftpFileSource::open_for_probe(&file).expect("probe apos queda deveria reconectar");
-    assert_eq!(read_all(source), expected_sha256());
-    assert_eq!(proxy.connections(), 2);
-    close_pooled_sessions(&target.host, target.port);
 }

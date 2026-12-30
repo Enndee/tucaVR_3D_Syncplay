@@ -77,6 +77,7 @@ impl Clock for FakeClock {
 }
 
 pub struct SyncManager {
+    anchor_lock: Mutex<()>,
     audio_pts: Arc<Mutex<f64>>,
     start_time: Arc<Mutex<Option<Instant>>>,
     pause_start: Arc<Mutex<Option<Instant>>>,
@@ -96,6 +97,7 @@ impl SyncManager {
 
     pub fn with_clock(speed_bits: Arc<AtomicU32>, initial_pts: f64, clock: Arc<dyn Clock>) -> Self {
         Self {
+            anchor_lock: Mutex::new(()),
             audio_pts: Arc::new(Mutex::new(initial_pts)),
             start_time: Arc::new(Mutex::new(None)),
             pause_start: Arc::new(Mutex::new(None)),
@@ -105,6 +107,7 @@ impl SyncManager {
     }
 
     pub fn start(&mut self) {
+        let _guard = self.anchor_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.clock.now();
         if let Ok(mut st) = self.start_time.lock() {
             *st = Some(now);
@@ -116,26 +119,19 @@ impl SyncManager {
     }
 
     pub fn reset_to(&self, pts: f64) {
-        let now = self.clock.now();
-        if let Ok(mut st) = self.start_time.lock() {
-            *st = Some(now);
-        }
-        if let Ok(mut locked_pts) = self.audio_pts.lock() {
-            *locked_pts = pts;
-        }
+        self.reanchor(pts);
     }
 
     pub fn update_audio_pts(&self, pts: f64) {
-        let now = self.clock.now();
-        if let Ok(mut locked_pts) = self.audio_pts.lock() {
-            *locked_pts = pts;
-        }
-        if let Ok(mut st) = self.start_time.lock() {
-            *st = Some(now);
-        }
+        self.reanchor(pts);
     }
 
     pub fn update_master_clock(&self, time_sec: f64) {
+        self.reanchor(time_sec);
+    }
+
+    fn reanchor(&self, time_sec: f64) {
+        let _guard = self.anchor_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.clock.now();
         if let Ok(mut locked_pts) = self.audio_pts.lock() {
             *locked_pts = time_sec;
@@ -143,15 +139,24 @@ impl SyncManager {
         if let Ok(mut st) = self.start_time.lock() {
             *st = Some(now);
         }
+        if let Ok(mut paused) = self.pause_start.lock() {
+            if paused.is_some() {
+                *paused = Some(now);
+            }
+        }
     }
 
     pub fn pause(&self) {
+        let _guard = self.anchor_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut pt) = self.pause_start.lock() {
-            *pt = Some(self.clock.now());
+            if pt.is_none() {
+                *pt = Some(self.clock.now());
+            }
         }
     }
 
     pub fn resume(&self) {
+        let _guard = self.anchor_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut pt_lock) = self.pause_start.lock() {
             if let Some(pt) = *pt_lock {
                 let pause_duration = self.clock.now().saturating_duration_since(pt);
@@ -167,6 +172,7 @@ impl SyncManager {
     }
 
     pub fn get_master_clock(&self) -> f64 {
+        let _guard = self.anchor_lock.lock().unwrap_or_else(|e| e.into_inner());
         let pts_val = match self.audio_pts.lock() {
             Ok(p) => *p,
             Err(_) => 0.0,
@@ -211,30 +217,9 @@ pub fn acoustic_audio_pts(
     (packet_pts_sec - queue_delay_sec).max(0.0)
 }
 
-/// One step of the smoothed A/V drift (EMA, α = 0.1) reported as `av_drift_ms`.
-/// Kept in floating point: rounding the state each step stalls it up to 9 ms short of a steady drift.
-pub fn av_drift_ema_ms(prev_ms: f32, inst_ms: f64) -> f32 {
-    (prev_ms as f64 * 0.9 + inst_ms * 0.1) as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn settle_av_drift(steady_ms: f64, updates: usize) -> f32 {
-        (0..updates).fold(0.0, |prev, _| av_drift_ema_ms(prev, steady_ms))
-    }
-
-    #[test]
-    fn av_drift_ema_converges_to_a_steady_drift_of_either_sign() {
-        assert!(settle_av_drift(40.0, 200) >= 39.5);
-        assert!(settle_av_drift(-40.0, 200) <= -39.5);
-    }
-
-    #[test]
-    fn av_drift_ema_does_not_hide_small_steady_drift() {
-        assert!(settle_av_drift(5.0, 200) >= 4.5);
-    }
 
     fn speed_bits(speed: f32) -> Arc<AtomicU32> {
         Arc::new(AtomicU32::new(speed.to_bits()))
@@ -375,6 +360,23 @@ mod tests {
     }
 
     #[test]
+    fn repeated_pause_does_not_advance_clock_or_shorten_pause() {
+        let clock = Arc::new(FakeClock::new());
+        let mut sync = SyncManager::with_clock(speed_bits(1.0), 0.0, clock.clone());
+        sync.start();
+        clock.advance(Duration::from_secs(2));
+        sync.pause();
+        clock.advance(Duration::from_secs(10));
+        sync.pause();
+        assert!((sync.get_master_clock() - 2.0).abs() < 1e-6);
+        clock.advance(Duration::from_secs(5));
+        sync.resume();
+        assert!((sync.get_master_clock() - 2.0).abs() < 1e-6);
+        clock.advance(Duration::from_secs(1));
+        assert!((sync.get_master_clock() - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn start_preserves_nonzero_initial_pts() {
         let clock = Arc::new(FakeClock::new());
         let mut sync = SyncManager::with_clock(speed_bits(1.0), 120.0, clock.clone());
@@ -385,6 +387,28 @@ mod tests {
 
         clock.advance(Duration::from_millis(500));
         assert!((sync.get_master_clock() - 120.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paused_reanchor_resumes_without_freezing_for_previous_pause() {
+        for method in 0..3 {
+            let clock = Arc::new(FakeClock::new());
+            let mut sync = SyncManager::with_clock(speed_bits(1.0), 0.0, clock.clone());
+            sync.start();
+            sync.pause();
+            clock.advance(Duration::from_secs(30));
+            match method {
+                0 => sync.update_master_clock(0.049),
+                1 => sync.update_audio_pts(0.049),
+                _ => sync.reset_to(0.049),
+            }
+            clock.advance(Duration::from_secs(2));
+            assert!((sync.get_master_clock() - 0.049).abs() < 1e-6);
+            sync.resume();
+            clock.advance(Duration::from_secs(1));
+            assert!((sync.get_master_clock() - 1.049).abs() < 1e-6,
+                    "method {method}: {}", sync.get_master_clock());
+        }
     }
 
     #[test]

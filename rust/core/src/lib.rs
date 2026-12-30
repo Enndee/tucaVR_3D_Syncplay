@@ -2,6 +2,7 @@ pub mod audio_decoder;
 pub mod av1;
 pub mod decoder;
 pub mod demuxer;
+pub mod encoded_audio_export;
 pub mod format3d_detect;
 pub mod h264;
 pub mod hevc;

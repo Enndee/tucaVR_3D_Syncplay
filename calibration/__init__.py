@@ -1,0 +1,1 @@
+"""Offline clock-calibration primitives; no network or device operations."""

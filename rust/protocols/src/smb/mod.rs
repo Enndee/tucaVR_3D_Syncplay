@@ -26,13 +26,10 @@ pub mod uri;
 
 pub use uri::{SmbTarget, is_smb_uri, redact};
 
-use crate::SourceRuntime;
 use crate::chunking::split_range;
-use crate::folder_scan::{FolderWalk, ScanResult, WalkEntry, until_cancelled};
 use crate::prefetch::RangeSource;
 use crate::session_pool::{MAX_IDLE_PER_KEY, PoolKey, SESSION_TTL, SessionPool};
 use futures_util::future::join_all;
-use media_logic::session::InterruptHandle;
 use smb2::{ClientConfig, SmbClient};
 use std::io;
 use std::sync::LazyLock;
@@ -80,14 +77,15 @@ fn new_runtime() -> io::Result<Runtime> {
 fn client_config(t: &SmbTarget, auto_reconnect: bool) -> ClientConfig {
     ClientConfig {
         addr: format!("{}:{}", t.host, t.port),
-        timeout: crate::connect_timeout(),
+        timeout: Duration::from_secs(8),
         username: t.username.clone(),
         password: t.password.clone(),
         domain: t.domain.clone(),
         auto_reconnect,
         compression: true,
         dfs_enabled: true,
-        ..Default::default()
+        dfs_target_overrides: Default::default(),
+        connect_options: None,
     }
 }
 
@@ -147,16 +145,6 @@ impl SmbSession {
             .into_iter()
             .filter(|e| e.name != "." && e.name != "..")
             .collect())
-    }
-
-    async fn open_reader(
-        &mut self,
-        path: &str,
-    ) -> Result<smb2::client::stream::FileReader, String> {
-        self.client
-            .open_file_reader(&self.tree, path)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     async fn close(mut self) {
@@ -250,60 +238,60 @@ pub fn list_directory(t: &SmbTarget, path: &str) -> Result<Vec<SmbDirEntry>, Str
     })
 }
 
-/// Breadth-first folder walk checking for media files (see `crate::folder_scan`), on one session
-/// from the pool. Each listing is raced against `cancel`.
-pub fn scan_has_media(
-    t: &SmbTarget,
-    path: &str,
-    cancel: InterruptHandle,
-) -> Result<ScanResult, String> {
+/// Recursive folder walk checking for media files, using a dedicated session from the pool.
+pub fn scan_has_media(t: &SmbTarget, path: &str) -> Result<crate::folder_scan::ScanResult, String> {
     crate::POOL_RUNTIME.block_on(async {
-        let mut walk = FolderWalk::new(path.to_string(), cancel.clone());
-        let Some(first) = until_cancelled(list_on_session(t, path), &cancel).await else {
-            walk.abandon();
-            return Ok(walk.result());
-        };
-        let (mut session, first_entries) = first?;
+        let deadline = crate::folder_scan::deadline_from_now();
+        let (mut session, first_entries) = list_on_session(t, path).await?;
 
         let mut pending_entries = Some(first_entries);
-        while let Some(current) = walk.next_dir() {
+        let mut stack = vec![path.to_string()];
+        let (mut found, mut timed_out, mut skipped_unreadable) = (false, false, false);
+
+        while let Some(current) = stack.pop() {
+            if std::time::Instant::now() > deadline {
+                timed_out = true;
+                break;
+            }
             let entries = match pending_entries.take() {
                 Some(entries) => entries,
-                None => match until_cancelled(session.list(&current), &cancel).await {
-                    Some(Ok(e)) => e,
-                    Some(Err(_)) => {
-                        walk.skip_unreadable();
+                None => match session.list(&current).await {
+                    Ok(e) => e,
+                    Err(_) => {
+                        skipped_unreadable = true;
                         continue;
-                    }
-                    None => {
-                        walk.abandon();
-                        break;
                     }
                 },
             };
-            walk.visit(entries.into_iter().map(|e| {
+            for e in &entries {
                 if e.is_directory {
-                    WalkEntry::Dir(if current.is_empty() {
-                        e.name
+                    let child = if current.is_empty() {
+                        e.name.clone()
                     } else {
                         format!("{}/{}", current, e.name)
-                    })
+                    };
+                    stack.push(child);
                 } else if crate::folder_scan::is_media_filename(&e.name) {
-                    WalkEntry::Media
-                } else {
-                    WalkEntry::Other
+                    found = true;
+                    break;
                 }
-            }));
+            }
+            if found {
+                break;
+            }
         }
 
-        // A failed listing may mean the session died, and an abandoned one may still have a reply
-        // in flight: neither goes back to the pool.
-        if walk.skipped_unreadable() || walk.was_cancelled() {
+        // A failed listing may mean the session died: do not give it back to the pool.
+        if skipped_unreadable {
             dispose(vec![session]);
         } else {
             checkin(t, session);
         }
-        Ok(walk.result())
+        Ok(crate::folder_scan::ScanResult::from_walk(
+            found,
+            timed_out,
+            skipped_unreadable,
+        ))
     })
 }
 
@@ -315,13 +303,9 @@ pub fn scan_has_media(
 /// (diferente das chamadas de UI acima, que sao curtas): playback pode durar
 /// horas e o Wi-Fi do Quest cai (doc, secao 6, aviso "Timeout e reconexao").
 pub struct SmbFileSource {
-    runtime: SourceRuntime,
+    runtime: Runtime,
     reader: Option<smb2::client::stream::FileReader>,
     size: u64,
-    /// Set by `open_for_probe`: the pooled session the reader runs on, handed back on drop.
-    pooled: Option<(SmbTarget, SmbSession)>,
-    /// A failed read may mean the session died; it then does not go back to the pool.
-    read_failed: bool,
 }
 
 impl SmbFileSource {
@@ -342,64 +326,15 @@ impl SmbFileSource {
         })?;
         let size = reader.size();
         Ok(Self {
-            runtime: SourceRuntime::Own(runtime),
+            runtime,
             reader: Some(reader),
             size,
-            pooled: None,
-            read_failed: false,
-        })
-    }
-
-    /// Like `open`, on a session from the pool shared with listings and folder scans, so a
-    /// thumbnail probe skips the TCP connect, NEGOTIATE and NTLM rounds. A pooled session that
-    /// fails to open the file (dead after a server restart) is replaced by a fresh one. Without
-    /// `auto_reconnect`: a probe that loses its connection mid-read just fails.
-    pub fn open_for_probe(t: &SmbTarget) -> Result<Self, String> {
-        let (session, reader) = crate::POOL_RUNTIME.block_on(async {
-            if let Some(mut session) = checkout(t) {
-                match session.open_reader(&t.path).await {
-                    Ok(reader) => return Ok((session, reader)),
-                    Err(e) => {
-                        log::warn!(
-                            "SMB: probe open failed on a pooled session ({e}), reconnecting..."
-                        );
-                        dispose(vec![session]);
-                    }
-                }
-            }
-            let mut session = SmbSession::connect(t).await?;
-            match session.open_reader(&t.path).await {
-                Ok(reader) => Ok((session, reader)),
-                Err(e) => {
-                    dispose(vec![session]);
-                    Err(e)
-                }
-            }
-        })?;
-        Ok(Self {
-            runtime: SourceRuntime::Pool,
-            size: reader.size(),
-            reader: Some(reader),
-            pooled: Some((t.clone(), session)),
-            read_failed: false,
         })
     }
 }
 
 impl RangeSource for SmbFileSource {
     fn read_range(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let result = self.try_read_range(offset, buf);
-        self.read_failed |= result.is_err();
-        result
-    }
-
-    fn len(&self) -> Option<u64> {
-        Some(self.size)
-    }
-}
-
-impl SmbFileSource {
-    fn try_read_range(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let Some(reader) = self.reader.as_ref() else {
             return Err(io::Error::other("SmbFileSource ja fechado"));
         };
@@ -494,6 +429,10 @@ impl SmbFileSource {
         }
         Ok(total)
     }
+
+    fn len(&self) -> Option<u64> {
+        Some(self.size)
+    }
 }
 
 impl Drop for SmbFileSource {
@@ -501,16 +440,8 @@ impl Drop for SmbFileSource {
         // Fecha o handle no servidor de forma limpa em vez de so deixar a
         // conexao cair (que tambem libera o handle, mas so depois do timeout
         // de lease do servidor).
-        let closed = match self.reader.take() {
-            Some(reader) => self.runtime.block_on(reader.close()).is_ok(),
-            None => true,
-        };
-        if let Some((target, session)) = self.pooled.take() {
-            if closed && !self.read_failed {
-                checkin(&target, session);
-            } else {
-                dispose(vec![session]);
-            }
+        if let Some(reader) = self.reader.take() {
+            let _ = self.runtime.block_on(reader.close());
         }
     }
 }

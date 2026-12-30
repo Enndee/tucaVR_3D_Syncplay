@@ -1,0 +1,12 @@
+[package]
+name = "audio-frame-tests"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+crossbeam-channel = "0.5"

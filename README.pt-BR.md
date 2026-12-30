@@ -10,11 +10,11 @@
 <br/>
 
 <!-- Badges das Tecnologias Utilizadas -->
-![Kotlin](https://www.shieldcn.dev/badge/Kotlin-2.4.21-7F52FF.svg?logo=kotlin&variant=branded&size=sm)
+![Kotlin](https://www.shieldcn.dev/badge/Kotlin-1.9.0-7F52FF.svg?logo=kotlin&variant=branded&size=sm)
 ![Rust](https://www.shieldcn.dev/badge/Rust-stable-000000.svg?logo=rust&variant=branded&size=sm)
 ![C++](https://www.shieldcn.dev/badge/C%2B%2B-20-00599C.svg?logo=cplusplus&variant=branded&size=sm)
 ![Vulkan](https://www.shieldcn.dev/badge/Vulkan-padr%C3%A3o-AC162C.svg?logo=vulkan&variant=branded&size=sm)
-![OpenXR](https://www.shieldcn.dev/badge/OpenXR-1.1.63-000000.svg?logo=khronosgroup&variant=branded&size=sm)
+![OpenXR](https://www.shieldcn.dev/badge/OpenXR-1.0.34-000000.svg?logo=khronosgroup&variant=branded&size=sm)
 ![Android](https://www.shieldcn.dev/badge/Android-SDK%2034-3DDC84.svg?logo=android&variant=branded&size=sm)
 
   <h3>tucaVR</h3>
@@ -77,7 +77,7 @@ As leituras remotas passam por um leitor com prefetch e chunking, que dispara *r
 
 ### Qualidade de vida
 
-Navegador web embutido (Android System WebView) em um painel próprio, visualização de fotos e fotos 360°/3D, hand tracking, passthrough, ambientes 3D selecionáveis, downloads e playlists.
+Navegador web embutido (GeckoView) em um painel próprio, visualização de fotos e fotos 360°/3D, hand tracking, passthrough, ambientes 3D selecionáveis, downloads e playlists.
 
 Histórico de reprodução com "continuar assistindo" e prompt de retomada, thumbnails geradas para arquivos locais e de rede, armazenamento criptografado de credenciais (`EncryptedSharedPreferences`), servidores salvos, ordenação e filtros no navegador de arquivos, monitoramento térmico e uma UI totalmente localizada (inglês, português-BR e espanhol; veja [`docs/i18n.md`](docs/i18n.md) para diretrizes de contribuição de tradução).
 
@@ -107,11 +107,11 @@ O projeto foi criado com a ideia de poder acessar os meus próprios arquivos do 
 | [Android Platform Tools (adb)](https://developer.android.com/tools/releases/platform-tools) | mais recente | developer.android.com |
 | [Docker + Compose](https://docs.docker.com/get-docker/) | *opcional* — só para os testes de integração dos protocolos de rede | docs.docker.com |
 
-> **O Gradle não está nessa lista de propósito** — o repositório já traz o Gradle Wrapper (9.9.3), então o `./gradlew` cuida disso pra você.
+> **O Gradle não está nessa lista de propósito** — o repositório já traz o Gradle Wrapper (8.7), então o `./gradlew` cuida disso pra você.
 
 **Meta OpenXR SDK**
 
-O `./scripts/setup-deps.sh` baixa o último [release público do Meta OpenXR SDK no GitHub](https://github.com/meta-quest/Meta-OpenXR-SDK/releases) para `sdk/meta-openxr-sdk/` se ele ainda não estiver presente. Essa pasta é ignorada pelo git; cada máquina precisa da sua própria cópia.
+`sdk/meta-openxr-sdk/` é ignorada pelo git. Quando ela não existe, `./scripts/setup-deps.sh` exige que `META_OPENXR_SDK_URL` aponte para um arquivo versionado e imutável e que `META_OPENXR_SDK_SHA256` contenha o SHA-256 publicado de 64 caracteres antes de baixar ou extrair qualquer conteúdo. Não use uma URL móvel `latest` nem um checksum sem verificação. Antes de executar a preparação, obtenha os dois valores do registro de proveniência/checksum do release. Isso verifica os bytes do arquivo, mas não comprova sozinho o fechamento de todas as dependências de build nem qualifica um candidato. O script também fixa uma revisão específica do código-fonte `ffmpeg-android-maker`.
 
 ### Instalação
 
@@ -125,7 +125,7 @@ O `./scripts/setup-deps.sh` baixa o último [release público do Meta OpenXR SDK
   cd tucaVR
   ```
 
-3. Prepare as dependências externas (clona o `ffmpeg-android-maker` e baixa o SDK da Meta se ele não estiver presente):
+3. Prepare as dependências externas. Se o SDK da Meta estiver ausente, primeiro informe a URL imutável e o SHA-256 publicado (veja acima); a preparação fixa a revisão do código-fonte FFmpeg-maker:
   ```sh
   ./scripts/setup-deps.sh
   ```
@@ -230,7 +230,3 @@ Contribuições são bem-vindas — comece pelo [`CONTRIBUTING.md`](CONTRIBUTING
 # 📄 Licença
 
 Distribuído sob a Licença MIT. Veja [`LICENSE`](LICENSE) para os detalhes.
-
-# 🔒 Privacidade
-
-O tucaVR não tem analytics nem rastreamento e não envia nada ao desenvolvedor. Veja a [Política de Privacidade](docs/PRIVACY.md) (em inglês).

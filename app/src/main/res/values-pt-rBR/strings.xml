@@ -41,6 +41,8 @@
     <!-- Configuracoes (SettingsScreen) -->
     <string name="settings_title">Configuracoes</string>
     <string name="settings_section_video">Video</string>
+    <string name="settings_auto_refresh_label">Ajustar taxa da tela aos FPS do filme</string>
+    <string name="settings_auto_refresh_description">Solicita opcionalmente uma taxa compatível com os FPS do filme. Desativado, o alvo padrão é 90 Hz; o headset pode escolher outra taxa.</string>
     <string name="settings_upscaling_label">Upscaling de Video e Super Resolucao</string>
     <string name="settings_upscaling_description">Aumenta a nitidez e a eficiencia da GPU via MQSR (Meta Quest Super Resolution) e processamento de shader Snapdragon GSR.</string>
     <string name="settings_upscaling_mode_off">Desativado</string>
@@ -54,13 +56,6 @@
     <string name="settings_foveated_mode_medium">Medio</string>
     <string name="settings_foveated_mode_high">Alto</string>
     <string name="settings_foveated_mode_auto">Automatico (Adaptativo)</string>
-    <string name="settings_direct_video_layer_label">Camada de vídeo direta</string>
-    <string name="settings_direct_video_layer_description">Exibe vídeos e fotos em 2D, SBS, OU, 360 e 180 como uma camada própria para uma imagem mais nítida. Desative para comparar com a renderização anterior. Somente Vulkan.</string>
-    <string name="settings_lut_label">LUT de Cor 3D (.cube)</string>
-    <string name="settings_lut_description">Aplica uma LUT criativa de gradação de cor à reprodução de vídeo.</string>
-    <string name="settings_lut_none">Nenhum</string>
-    <string name="settings_lut_load_button">Carregar LUT</string>
-    <string name="settings_lut_clear_button">Limpar LUT</string>
     <string name="settings_ambient_mode_label">Modo Ambiente</string>
     <string name="settings_ambient_mode_description">Adiciona um halo de luz suave atras da tela, com a cor do proprio video. So visivel no ambiente Void. So no Vulkan.</string>
     <string name="settings_section_lighting">Iluminação e Ambiente</string>
@@ -75,15 +70,10 @@
     <string name="settings_color_temperature_label">Temperatura de Cor</string>
     <string name="settings_color_temperature_description">Ajusta o calor da cor da tela de vídeo de quente a neutro (2700K a 6500K).</string>
     <string name="settings_color_temperature_kelvin">%1$dK</string>
-    <string name="settings_hdr_luminance_label">Brilho HDR</string>
-    <string name="settings_hdr_luminance_description">Ajusta o brilho dos vídeos HDR. Não afeta vídeos SDR.</string>
-    <string name="settings_hdr_luminance_percent">%1$d%%</string>
     <string name="settings_night_mode_label">Modo Noturno</string>
     <string name="settings_night_mode_description">Reduz a emissão de luz azul (~3000K) para conforto visual em ambientes escuros.</string>
     <string name="quality_warning_thermal">Limite termico atingido: reduzindo qualidade para resfriar o dispositivo.</string>
     <string name="quality_warning_8k60">Video 8K com alta taxa de quadros pode apresentar quedas em hardware movel.</string>
-    <string name="settings_match_content_frame_rate_label">Sincronizar taxa de quadros</string>
-    <string name="settings_match_content_frame_rate_description">Sincroniza a taxa do display com o fps do vídeo (ex: 72 ou 120 Hz para 24 fps) para eliminar trepidação.</string>
     <string name="settings_pause_on_exit_label">Pausar ao sair</string>
     <string name="settings_pause_on_exit_description">Pausa o video automaticamente ao voltar ao menu do sistema ou passthrough.</string>
     <string name="settings_section_audio">Audio</string>
@@ -92,6 +82,18 @@
     <string name="settings_spatial_audio_mode_off">Desligado</string>
     <string name="settings_spatial_audio_mode_binaural">Binaural</string>
     <string name="settings_spatial_audio_mode_downmix">Downmix</string>
+    <string name="settings_shared_audio_debug_title">Áudio compartilhado experimental (somente depuração)</string>
+    <string name="settings_shared_audio_debug_description">Ao ativar, o áudio selecionado do filme pode ser enviado sem criptografia pela rede local e reproduzido pela saída do servidor. Use somente em uma rede confiável. O servidor também exige a rota de áudio ao vivo, o dispositivo de saída, a política de sincronização medida e a confirmação de saída.</string>
+    <string name="settings_shared_audio_debug_consent">Permitir áudio sem criptografia na rede local e saída do servidor</string>
+    <string name="settings_shared_audio_policy_ready">A política medida do relógio de início está instalada.</string>
+    <string name="settings_shared_audio_policy_missing">Importe a política medida do relógio de início para este headset.</string>
+    <string name="settings_shared_audio_policy_import_button">Importar JSON da política do relógio</string>
+    <string name="settings_shared_audio_request_button">Solicitar áudio ao vivo para a próxima sessão compartilhada</string>
+    <string name="settings_shared_audio_request_queued">Solicitação de áudio ao vivo enfileirada para a próxima sessão compartilhada elegível.</string>
+    <string name="settings_shared_audio_request_unavailable">Ative o consentimento de áudio e importe primeiro uma política de relógio válida.</string>
+    <string name="settings_shared_audio_consent_save_failed">Não foi possível salvar o consentimento de áudio ao vivo.</string>
+    <string name="settings_shared_audio_policy_imported">Política medida do relógio importada.</string>
+    <string name="settings_shared_audio_policy_import_failed">Não foi possível ler a política do relógio ou ela não corresponde ao formato exigido.</string>
     <string name="settings_spatial_head_tracking_label">Head Tracking no Audio</string>
     <string name="settings_spatial_head_tracking_description">Rotaciona as caixas acusticas virtuais e o palco sonoro ao virar a cabeca para realismo espacial.</string>
     <string name="settings_spatial_screen_locked_label">Áudio fixo na tela (Screen-locked)</string>
@@ -165,9 +167,6 @@
     <string name="env_passthrough_title">Passthrough (MR)</string>
     <string name="env_passthrough_desc">Realidade Mista exibindo o ambiente real ao seu redor.</string>
     <string name="env_reset_anchor_button">Redefinir para Âncora do Ambiente</string>
-    <string name="env_import_button">Importar ambiente</string>
-    <string name="env_import_success">Ambiente importado</string>
-    <string name="env_import_failed">Não foi possível importar o ambiente</string>
 
     <!-- Environment Validation (Phase 1.0 §1 T1.1 / Issue #62) -->
     <string name="env_validate_ok">Ambiente válido</string>
@@ -260,14 +259,6 @@
     <!-- Rede: lista unificada de servidores salvos, cross-protocolo (NetworkHomeScreen) -->
     <string name="network_saved_servers_header">Servidores salvos</string>
     <string name="network_saved_servers_empty">(nenhum servidor salvo)</string>
-
-    <!-- Network: error codes sent by the bridge as ERROR:<CODE>:<detail> (NetworkError) -->
-    <string name="network_error_auth">O servidor recusou o usuário ou a senha, ou negou o acesso.</string>
-    <string name="network_error_timeout">O servidor demorou demais para responder. Confira o endereço e a sua rede.</string>
-    <string name="network_error_not_found">O compartilhamento, a pasta ou o arquivo não foi encontrado no servidor.</string>
-    <string name="network_error_tls">A conexão segura falhou: o certificado do servidor não é confiável.</string>
-    <string name="network_error_unreachable">Não foi possível alcançar o servidor. Confira o endereço, a porta e se ele está na mesma rede.</string>
-    <string name="network_error_unknown">Não foi possível conectar ao servidor.</string>
 
     <!-- Rede: aba DLNA -->
     <string name="network_dlna_header">Servidores UPnP / DLNA</string>
@@ -382,15 +373,6 @@
     <string name="network_sftp_form_status_connecting">Conectando...</string>
     <string name="network_sftp_form_status_error_format">Falha: %1$s</string>
     <string name="network_sftp_form_status_connected">Conectado</string>
-    <string name="network_sftp_trust_title">Confiar neste servidor?</string>
-    <string name="network_sftp_trust_message">É a primeira conexão com %1$s. Compare esta impressão digital com a do servidor (ssh-keygen -lf no servidor); depois de confiada, ela fica salva e é conferida em toda conexão.\n\n%2$s · %3$s</string>
-    <string name="network_sftp_trust_confirm">Confiar e conectar</string>
-    <string name="network_sftp_trust_cancel">Cancelar</string>
-    <string name="network_sftp_trust_canceled">Servidor não confiado. Nada foi salvo.</string>
-    <string name="network_sftp_host_key_changed">A identidade do servidor mudou. Se isso era esperado (servidor reinstalado ou recriado), edite o servidor, esqueça a chave dele e conecte de novo.</string>
-    <string name="network_sftp_pinned_host_key_format">Chave confiável do servidor: %1$s</string>
-    <string name="network_sftp_forget_host_key">Esquecer chave do servidor</string>
-    <string name="network_sftp_host_key_forgotten">Chave esquecida. A próxima conexão vai pedir para confiar no servidor de novo.</string>
 
     <!-- T5.4: Rede: aba NFS -->
     <string name="network_nfs_saved_servers_header">Servidores salvos</string>
@@ -479,20 +461,7 @@
     <string name="player_menu_screen_distance_far">Longe</string>
     <string name="player_menu_screen_curve">CURVATURA</string>
     <string name="player_menu_screen_curve_flat">Plana</string>
-    <string name="player_menu_screen_curve_mild">Suave</string>
-    <string name="player_menu_screen_curve_moderate">Moderada</string>
-    <string name="player_menu_screen_curve_strong">Forte</string>
-    <string name="player_menu_screen_aspect">PROPORÇÃO</string>
-    <string name="player_menu_screen_aspect_default">Padrão</string>
-    <string name="player_menu_screen_aspect_ratio_format">%1$d:%2$d</string>
-    <string name="player_menu_screen_aspect_custom">PERSONALIZADA</string>
-    <string name="player_menu_screen_aspect_width">Largura</string>
-    <string name="player_menu_screen_aspect_height">Altura</string>
-    <string name="player_menu_screen_aspect_decrease">–</string>
-    <string name="player_menu_screen_aspect_increase">+</string>
-    <string name="player_menu_screen_bed_mode">MODO CAMA</string>
-    <string name="player_menu_screen_bed_mode_off">Normal</string>
-    <string name="player_menu_screen_bed_mode_on">Cama (3DoF)</string>
+    <string name="player_menu_screen_curve_curved">Curva</string>
     <string name="player_menu_speed_title">Velocidade</string>
     <string name="player_menu_volume_title">Volume</string>
     <string name="player_menu_volume_hint">O stick esquerdo também muda o volume</string>
@@ -516,10 +485,6 @@
     <string name="player_mode_fisheye_190_mono">Fisheye 190°</string>
     <string name="player_mode_fisheye_190_sbs">Fisheye 190° 3D (SBS)</string>
     <string name="player_btn_swap_eyes">Trocar olhos</string>
-    <string name="player_btn_2d_view">Visão 2D</string>
-    <string name="format_section_3d">Visão 3D</string>
-    <string name="format_fisheye_fov_label">Ângulo da lente</string>
-    <string name="format_fisheye_fov_value">%1$d°</string>
     <string name="player_btn_recenter">Recentralizar</string>
 
     <!-- Seletor de Formato de Tela (ScreenFormatModal - T3.4) -->
@@ -609,31 +574,6 @@
     <string name="settings_telemetry_export_label">Exportar Telemetria de Debug (CSV)</string>
     <string name="settings_telemetry_export_description">Grava periodicamente série temporal de desempenho (FPS, jitter, fila, térmico) em arquivos CSV de sessão na pasta de debug.</string>
 
-    <!-- Configurações: Sobre (Fase 1.0 T2.4 / Issue #71) -->
-    <string name="settings_section_about">Sobre</string>
-    <string name="settings_about_description">Versão do aplicativo, licenças de componentes de código aberto, créditos de tradução e informações de privacidade.</string>
-    <string name="settings_about_version_format">%1$s %2$s (%3$d)</string>
-    <string name="settings_about_app_tagline">Player de vídeo 2D, 3D e VR para Meta Quest 3. Sem telemetria nem analytics.</string>
-    <string name="settings_about_licenses_title">Licenças de código aberto</string>
-    <string name="settings_about_licenses_subtitle">Componentes de terceiros incluídos no app.</string>
-    <string name="settings_about_component_ffmpeg">FFmpeg</string>
-    <string name="settings_about_license_ffmpeg">LGPL 2.1 · sem --enable-gpl</string>
-    <string name="settings_about_component_meta_openxr">Meta OpenXR SDK</string>
-    <string name="settings_about_license_meta_openxr">Oculus SDK License Agreement</string>
-    <string name="settings_about_component_rust_crates">Crates Rust</string>
-    <string name="settings_about_license_rust">MIT / Apache-2.0 · cargo-deny</string>
-    <string name="settings_about_translators_title">Tradutores</string>
-    <string name="settings_about_translators_subtitle">Lidos de assets/TRANSLATORS.md: entrar na lista não exige mudar código.</string>
-    <string name="settings_about_translators_empty">Nenhum crédito de tradução listado ainda.</string>
-    <string name="settings_about_reviewed_by_format">Revisado por: %1$s</string>
-    <string name="settings_about_review_pending">Revisão pendente</string>
-    <string name="settings_about_privacy_eyebrow">PRIVACIDADE</string>
-    <string name="settings_about_privacy_version_format">%1$s (%2$d) · %3$s</string>
-    <string name="settings_about_build_debug">Debug</string>
-    <string name="settings_about_build_release">Release</string>
-    <string name="settings_about_privacy_headline">Nenhum dado sai do Quest.</string>
-    <string name="settings_about_privacy_details">O exportador de depuração grava CSV só no aparelho e vem desligado por padrão. Nenhuma senha vai para o log.</string>
-
     <!-- Modal de Estatísticas Técnicas -->
     <string name="player_btn_debug_stats">Estatísticas Técnicas</string>
     <string name="debug_stats_modal_title">Estatísticas Técnicas</string>
@@ -659,8 +599,8 @@
 
     <string name="debug_stats_section_charts">Gráficos</string>
     <string name="debug_stats_chart_g1_title">Estágio do pipeline (60s)</string>
-    <string name="debug_stats_chart_g2_title">Histograma de frame time (buckets: no tempo/+1/+2 vsyncs, &lt;50/100/150/250/≥250ms)</string>
-    <string name="debug_stats_chart_g3_title">Saúde do buffer (s) / Rede (MiB/s)</string>
+    <string name="debug_stats_chart_g2_title">Histograma de frame time (buckets: &lt;11,1/16,7/20/33,3/50/100/250/≥250ms)</string>
+    <string name="debug_stats_chart_g3_title">Saúde do buffer (s) / Rede (MB/s)</string>
     <string name="debug_stats_chart_g4_title">Drift A/V (ms)</string>
     <string name="debug_stats_chart_g5_title">Tempo de GPU vs. orçamento (ms)</string>
 
@@ -675,7 +615,6 @@
 
     <string name="debug_stats_label_source">Origem / Protocolo</string>
     <string name="debug_stats_label_network_speed">Taxa de Rede</string>
-    <string name="debug_stats_label_network_link_speed">Taxa do Link (último bloco)</string>
     <string name="debug_stats_label_buffer_queue">Fila de Buffer</string>
     <string name="debug_stats_label_presentation_pending">Frames Aguardando Exibição</string>
     <string name="debug_stats_label_fetch_latency">Latência por Bloco</string>
@@ -742,7 +681,6 @@
     <string name="photo_viewer_stereo_sbs">3D SBS</string>
     <string name="photo_viewer_stereo_ou">3D OU</string>
     <string name="photo_viewer_dimensions_format">%1$d × %2$d</string>
-    <string name="photo_viewer_downscale_format">%1$d × %2$d (reduzida para %3$d × %4$d)</string>
     <string name="photo_viewer_loading">Carregando foto…</string>
     <string name="photo_viewer_error">Não foi possível carregar a foto</string>
 
@@ -752,10 +690,6 @@
     <string name="download_started_toast">Baixando %1$s…</string>
     <string name="downloads_title">Downloads</string>
     <string name="downloads_notification_title">Downloads do tucaVR</string>
-    <string name="downloads_notification_channel_desc">Progresso de downloads offline</string>
-    <string name="downloads_notification_progress_format">%1$s (%2$d%%)</string>
-    <string name="downloads_notification_progress_speed_format">%1$s (%2$d%% • %3$s)</string>
-    <string name="downloads_speed_mbps_format">%1$.1f MB/s</string>
     <string name="downloads_storage_format">%1$s livres de %2$s</string>
     <string name="downloads_storage_low_warning">Aviso: Pouco espaço disponível (&lt; 2 GB restantes)</string>
     <string name="downloads_empty">Nenhum download no momento</string>
@@ -775,7 +709,7 @@
     <string name="webbrowser_btn_forward">Avançar</string>
     <string name="webbrowser_btn_reload">Recarregar</string>
     <string name="webbrowser_btn_home">Início</string>
-    <string name="webbrowser_hint_url">Pesquisar ou digitar URL...</string>
+    <string name="webbrowser_hint_url">Digite uma URL...</string>
     <string name="webbrowser_btn_add_bookmark">Adicionar favorito</string>
     <string name="webbrowser_btn_remove_bookmark">Remover favorito</string>
     <string name="webbrowser_btn_toggle_curved">Alternar tela curva em VR</string>
@@ -805,25 +739,12 @@
     <string name="webbrowser_error_malformed_url">Este endereço não é válido.</string>
     <string name="webbrowser_error_generic">Algo deu errado ao carregar esta página.</string>
     <string name="webbrowser_error_label_url">Endereço</string>
-    <string name="webbrowser_btn_open_meta_browser">Abrir no Meta Browser</string>
-    <string name="webbrowser_btn_open_in_player">Abrir no Player</string>
-    <string name="webbrowser_media_play">Reproduzir vídeo</string>
-    <string name="webbrowser_media_pause">Pausar vídeo</string>
-    <string name="webbrowser_media_rewind_10s">-10s</string>
-    <string name="webbrowser_media_forward_10s">+10s</string>
-    <string name="webbrowser_media_mute">Silenciar vídeo</string>
-    <string name="webbrowser_media_unmute">Ativar som do vídeo</string>
-    <string name="webbrowser_media_time_format">%1$s / %2$s</string>
-    <string name="webbrowser_status_media_protected">Vídeo protegido ou com DRM não pode ser aberto no player nativo. Tente Abrir no Meta Browser.</string>
-    <string name="webbrowser_status_open_meta_browser_failed">Não foi possível abrir o Meta Browser neste dispositivo.</string>
-    <string name="webbrowser_btn_open_in_player_quality">Abrir no Player (%1$s)</string>
-    <string name="webbrowser_btn_switch_quality">Alternar qualidade do vídeo</string>
-    <string name="webbrowser_search_engine_label">Buscador</string>
 
     <!-- Sidebar navigation -->
     <string name="sidebar_item_home">Início</string>
     <string name="sidebar_item_files">Arquivos</string>
     <string name="sidebar_item_network">Rede</string>
+    <string name="sidebar_item_shared_server">Servidor compartilhado</string>
     <string name="sidebar_item_playlists">Playlists</string>
     <string name="sidebar_item_downloads">Downloads</string>
     <string name="sidebar_item_settings">Configurações</string>
@@ -914,49 +835,63 @@
     <string name="settings_telemetry_temp">Status Térmico: %1$s</string>
     <string name="settings_telemetry_refresh">Taxa de Atualização: %1$s</string>
 
-    <!-- Startup intro -->
-    <string name="intro_skip_hint">Aperte o gatilho ou faça pinça para pular</string>
-
-    <!-- Issue #67: Missing unified settings sections -->
-    <string name="settings_dominant_hand_label">Mão Dominante</string>
-    <string name="settings_dominant_hand_desc">Escolha qual controle ou mão rastreada conduz o raio apontador. Automático alterna para a mão que apertar o gatilho ou fizer pinça.</string>
-    <string name="settings_dominant_hand_auto">Automático</string>
-    <string name="settings_dominant_hand_right">Direita</string>
-    <string name="settings_dominant_hand_left">Esquerda</string>
-    <string name="settings_section_accessibility">Acessibilidade</string>
-    <string name="settings_accessibility_desc">Opções de conforto, redefinição de posição da tela e orientação de IPD.</string>
-    <string name="settings_reset_screen_label">Redefinir Posição da Tela</string>
-    <string name="settings_reset_screen_desc">Restaura a tela virtual para a posição e o tamanho padrão do ambiente ativo.</string>
-    <string name="settings_reset_screen_button">Redefinir Posição</string>
-    <string name="settings_reset_screen_done">Posição da tela restaurada para o padrão do ambiente.</string>
-    <string name="settings_ipd_hint_label">IPD e Conforto Visual</string>
-    <string name="settings_ipd_hint_desc">Para maior nitidez em 3D e menor fadiga ocular, ajuste o seletor físico de distância entre as lentes (IPD) na borda inferior esquerda do Quest 3 até o texto ficar nítido.</string>
-    <string name="settings_section_language">Idioma</string>
-    <string name="settings_language_desc">Substitui o idioma da interface e o idioma preferido de legendas independentemente do idioma do sistema.</string>
-    <string name="settings_language_label">Idioma do Aplicativo</string>
-    <string name="settings_language_auto">Automático</string>
-    <string name="settings_language_pt_br">Português (BR)</string>
-    <string name="settings_language_en">English</string>
-    <string name="settings_language_es">Español</string>
-    <string name="settings_language_preview_title">Prévia ao Vivo dos Textos</string>
-    <string name="settings_language_preview_sample_format">%1$s · %2$s · %3$s · %4$s · %5$s</string>
-    <string name="settings_section_network">Rede</string>
-    <string name="settings_network_desc">Tempo limite padrão de conexão para fontes remotas e servidores SFTP confiáveis.</string>
-    <string name="settings_network_timeout_label">Tempo Limite de Conexão</string>
-    <string name="settings_network_timeout_desc">Tempo máximo de espera ao conectar em servidores SMB, SFTP, FTP, NFS, WebDAV e HTTP(S).</string>
-    <string name="settings_network_search_engine_label">Mecanismo de busca do navegador</string>
-    <string name="settings_network_search_engine_desc">Mecanismo de busca usado ao pesquisar na barra de endereço do navegador.</string>
-    <string name="settings_network_timeout_seconds_format">%1$ds</string>
-    <string name="settings_network_trusted_sftp_title">Servidores SFTP Confiáveis</string>
-    <string name="settings_network_trusted_sftp_desc">Servidores cuja impressão digital da chave SSH foi verificada e fixada na primeira conexão.</string>
-    <string name="settings_network_trusted_sftp_empty">Nenhum servidor SFTP confiável salvo ainda.</string>
-    <string name="settings_network_trusted_sftp_host_format">%1$s:%2$d</string>
-    <string name="settings_network_trusted_sftp_forget">Esquecer</string>
-    <string name="settings_restore_defaults_title">Redefinir Configurações</string>
-    <string name="settings_restore_defaults_desc">Restaura todas as preferências de vídeo, iluminação, áudio, controles, idioma e tempo limite de rede para os padrões. Servidores salvos, credenciais, playlists e histórico são preservados.</string>
-    <string name="settings_restore_defaults_button">Restaurar Padrões</string>
-    <string name="settings_restore_defaults_confirm_title">Restaurar configurações padrão?</string>
-    <string name="settings_restore_defaults_confirm_message">Todas as preferências (vídeo, iluminação, áudio, controles, idioma e tempo limite de rede) voltarão aos valores de fábrica. Servidores salvos, senhas e histórico não serão apagados.</string>
-    <string name="settings_restore_defaults_confirm_action">Restaurar</string>
-
+    <string name="shared_server">Servidor compartilhado</string>
+    <string name="shared_empty_cache">Nenhuma mídia compartilhada no cache.</string>
+    <string name="shared_cache_entry">%1$s • %2$d bytes</string>
+    <string name="shared_delete">Excluir</string>
+    <string name="shared_confirm_delete">Confirmar exclusão</string>
+    <string name="shared_deleted">Arquivo do cache excluído.</string>
+    <string name="shared_delete_failed">Não foi possível excluir o arquivo do cache (pode estar em uso).</string>
+    <string name="shared_keep">Manter</string>
+    <string name="shared_mode_preloaded">Modo: pré-carregado — baixar e verificar antes da reprodução local</string>
+    <string name="shared_mode_streaming">Modo: streaming — reproduzir do servidor</string>
+    <string name="shared_playback_mode">Modo de reprodução</string>
+    <string name="shared_streaming">Streaming</string>
+    <string name="shared_preloaded">Pré-carregado</string>
+    <string name="shared_verification">A verificação confirma o conteúdo, não que os dois headsets estejam prontos para reproduzir.</string>
+    <string name="shared_pinned">Arquivos usados ou verificados nesta sessão não podem ser excluídos até o processo do aplicativo encerrar.</string>
+    <string name="shared_preload_help">O pré-carregamento segue a seleção da sessão compartilhada. Após cancelar, mude o modo ou reconecte para tentar novamente.</string>
+    <string name="shared_cancel_preload">Cancelar pré-carregamento</string>
+    <string name="shared_cache_title">Cache de pré-carregamento compartilhado</string>
+    <string name="shared_cache_help">O cache usa IDs de conteúdo; os nomes originais não são armazenados. Esses arquivos são separados de Downloads.</string>
+    <string name="shared_refresh_cache">Atualizar arquivos do cache</string>
+    <string name="shared_preload_status">Pré-carregamento: %1$s</string>
+    <string name="shared_address_hint">https://servidor:porta</string>
+    <string name="shared_code_hint">Código de pareamento de dois dígitos</string>
+    <string name="shared_http_warning">HTTP envia códigos e tokens sem criptografia. O acesso sem código permite que qualquer pessoa na rede navegue e controle a mídia. Use apenas uma rede isolada confiável.</string>
+    <string name="shared_allow_http">Permitir HTTP inseguro em uma rede confiável</string>
+    <string name="shared_discovery_warning">Os resultados não são verificados. Confirme o endereço antes de parear.</string>
+    <string name="shared_selecting">Selecionando…</string>
+    <string name="shared_selected_wait">Selecionado; aguardando os headsets ficarem prontos…</string>
+    <string name="shared_selected_join">Selecionado; entrando na sessão…</string>
+    <string name="shared_selected_preload">Selecionado e pausado; aguarde os dois headsets concluírem o pré-carregamento e pressione Reproduzir.</string>
+    <string name="shared_selection_failed">Falha na seleção: %1$s</string>
+    <string name="shared_loading">Carregando…</string>
+    <string name="shared_up">← Acima</string>
+    <string name="shared_entries">%1$d itens</string>
+    <string name="shared_browse_failed">Falha ao navegar: %1$s</string>
+    <string name="shared_http_consent">Autorize HTTP em rede confiável antes de conectar.</string>
+    <string name="shared_connecting">Conectando…</string>
+    <string name="shared_connection_failed">Falha na conexão: %1$s. Ative o acesso sem código no servidor ou use pareamento.</string>
+    <string name="shared_scan">Buscar servidores compartilhados na LAN</string>
+    <string name="shared_scanning">Buscando na LAN…</string>
+    <string name="shared_none_found">Nenhum servidor encontrado. Digite um endereço ou busque novamente.</string>
+    <string name="shared_unverified_servers">Servidores não verificados: selecione seu servidor confiável.</string>
+    <string name="shared_selected_server">Selecionado %1$s (não verificado).</string>
+    <string name="shared_scan_failed">Falha na busca: %1$s. Digite um endereço manualmente.</string>
+    <string name="shared_connect_no_code">Conectar sem código</string>
+    <string name="shared_pair">Parear e navegar</string>
+    <string name="shared_enter_code">Digite o código de pareamento de dois dígitos.</string>
+    <string name="shared_calibration">Calibração (somente este headset; passos de 10 ms não são precisão medida). Comece com volume baixo; o vídeo pode piscar.</string>
+    <string name="shared_offset">Deslocamento de vídeo: %1$d ms (positivo adianta o vídeo; aplicado durante a reprodução)</string>
+    <string name="shared_minus_ten">−10 ms</string>
+    <string name="shared_plus_ten">+10 ms</string>
+    <string name="shared_play_clip">Reproduzir Audio_Video_Sync_Test.mp4</string>
+    <string name="shared_finding_clip">Procurando vídeo de calibração…</string>
+    <string name="shared_clip_unavailable">Vídeo indisponível. Ative o compartilhamento do arquivo de calibração e reinicie o servidor.</string>
+    <string name="shared_clip_failed">Falha na busca de calibração: %1$s</string>
+    <string name="format_swap_eyes">Inverter olhos: %1$s</string>
+    <string name="format_swap_eyes_off">Normal</string>
+    <string name="format_swap_eyes_on">Invertidos</string>
+    <string name="format_swap_eyes_help">Use se as imagens dos olhos esquerdo e direito parecerem invertidas.</string>
 </resources>

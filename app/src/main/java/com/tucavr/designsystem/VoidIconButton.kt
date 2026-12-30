@@ -6,12 +6,6 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.widget.ImageButton
 
-// The ACTIVE icon is colorBackground, so without its accent fill it vanishes into the player bar.
-internal fun iconButtonDrawsContainer(
-    style: VoidButtonStyle,
-    isTransparent: Boolean,
-): Boolean = !isTransparent || style == VoidButtonStyle.ACTIVE
-
 class VoidIconButton
     @JvmOverloads
     constructor(
@@ -65,14 +59,13 @@ class VoidIconButton
                 }
             }
 
-            val drawsContainer = iconButtonDrawsContainer(style, isTransparent)
             val baseBg =
                 GradientDrawable().apply {
-                    setColor(if (drawsContainer) bgColor else android.graphics.Color.TRANSPARENT)
+                    setColor(if (isTransparent) android.graphics.Color.TRANSPARENT else bgColor)
                     cornerRadius = if (isCircular) VoidTheme.dp(context, 200f) else VoidTheme.dp(context, VoidTheme.cornerRadiusDp)
                     setStroke(
-                        if (drawsContainer) VoidTheme.dpToPx(context, VoidTheme.borderWidthDp) else 0,
-                        if (drawsContainer) borderColor else android.graphics.Color.TRANSPARENT,
+                        if (isTransparent) 0 else VoidTheme.dpToPx(context, VoidTheme.borderWidthDp),
+                        if (isTransparent) android.graphics.Color.TRANSPARENT else borderColor,
                     )
                 }
 

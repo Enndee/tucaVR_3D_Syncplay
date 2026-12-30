@@ -36,56 +36,43 @@ class SidebarView(
         val destination: Destination,
         val iconRes: Int,
         val titleRes: Int,
+        val requiresServer: Boolean = false,
         val isMatchesCurrent: (Destination) -> Boolean,
     )
 
     private val items =
         listOf(
             SidebarItem(
-                destination = Destination.Home,
-                iconRes = R.drawable.ic_browser_home,
-                titleRes = R.string.sidebar_item_home,
-                isMatchesCurrent = { it is Destination.Home },
+                destination = Destination.SharedServer,
+                iconRes = R.drawable.ic_computer,
+                titleRes = R.string.sidebar_item_shared_server,
+                requiresServer = false,
+                isMatchesCurrent = { it is Destination.SharedServer },
             ),
             SidebarItem(
-                destination = Destination.LocalFiles(Environment.getExternalStorageDirectory().absolutePath),
-                iconRes = R.drawable.ic_folder,
-                titleRes = R.string.sidebar_item_files,
-                isMatchesCurrent = { it is Destination.LocalFiles },
+                destination = Destination.SharedMovies,
+                iconRes = R.drawable.ic_movie,
+                titleRes = R.string.sidebar_item_shared_movies,
+                requiresServer = true,
+                isMatchesCurrent = { it is Destination.SharedMovies },
             ),
             SidebarItem(
-                destination = Destination.NetworkHome,
-                iconRes = R.drawable.ic_network,
-                titleRes = R.string.sidebar_item_network,
-                isMatchesCurrent = {
-                    it is Destination.NetworkHome ||
-                        it is Destination.NetworkFiles ||
-                        it is Destination.NetworkNfsFiles ||
-                        it is Destination.NetworkDlnaFiles ||
-                        it is Destination.NetworkFtpFiles ||
-                        it is Destination.NetworkSftpFiles ||
-                        it is Destination.NetworkWebdavFiles
-                },
-            ),
-            SidebarItem(
-                destination = Destination.Playlists,
-                iconRes = R.drawable.ic_view_list,
-                titleRes = R.string.sidebar_item_playlists,
-                isMatchesCurrent = { it is Destination.Playlists || it is Destination.PlaylistDetail },
-            ),
-            SidebarItem(
-                destination = Destination.Downloads,
-                iconRes = R.drawable.ic_download,
-                titleRes = R.string.sidebar_item_downloads,
-                isMatchesCurrent = { it is Destination.Downloads },
+                destination = Destination.SoundSyncTest,
+                iconRes = R.drawable.ic_audio,
+                titleRes = R.string.sidebar_item_sound_sync_test,
+                requiresServer = true,
+                isMatchesCurrent = { it is Destination.SoundSyncTest },
             ),
             SidebarItem(
                 destination = Destination.Settings,
                 iconRes = R.drawable.icon_settings,
                 titleRes = R.string.sidebar_item_settings,
+                requiresServer = false,
                 isMatchesCurrent = { it is Destination.Settings },
             ),
         )
+
+    private var serverConnected: Boolean = false
 
     private val itemViews = mutableListOf<Pair<SidebarItem, ItemViewHolder>>()
 
@@ -221,7 +208,18 @@ class SidebarView(
         updateActiveDestination(appNav.current)
     }
 
+    fun setServerConnected(connected: Boolean) {
+        serverConnected = connected
+        for ((item, holder) in itemViews) {
+            holder.container.visibility =
+                if (!item.requiresServer || connected) View.VISIBLE else View.GONE
+        }
+    }
+
     private fun handleItemClick(destination: Destination) {
+        if (destination is Destination.SharedMovies || destination is Destination.SoundSyncTest) {
+            if (!serverConnected) return
+        }
         appNav.selectSection(destination)
         updateActiveDestination(appNav.current)
         onDestinationChanged(appNav.current)
@@ -232,6 +230,8 @@ class SidebarView(
         val strokeWidth = VoidTheme.dpToPx(context, VoidTheme.borderWidthDp)
 
         for ((item, holder) in itemViews) {
+            holder.container.visibility =
+                if (!item.requiresServer || serverConnected) View.VISIBLE else View.GONE
             val isActive = item.isMatchesCurrent(destination)
 
             if (isActive) {

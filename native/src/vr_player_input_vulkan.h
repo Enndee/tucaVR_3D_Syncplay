@@ -1,63 +1,31 @@
 #pragma once
-// Included inside the anonymous namespace of vr_player_app_vulkan.cpp.
-// Do NOT add #include directives here: any header that opens a namespace (such as
-// `namespace vrplayer`) would be nested under `(anonymous namespace)::vrplayer` and
-// shadow `::vrplayer` for the rest of the translation unit. Add all includes at
-// global scope at the top of vr_player_app_vulkan.cpp instead.
+#include <openxr/openxr.h>
+#include <jni.h>
+#include <android_native_app_glue.h>
+#include "vk_math.h"
+#include "cylinder_hit.h"
+#include "controls_pose.h"
+#include "hand_tracking.h"
+#include "vr_player_feedback_overlay.h"
+#include "vr_player_ambient.h"
+#include <math.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 
 extern std::atomic<bool> g_requestControlsPanelVisible;
+extern std::atomic<bool> g_silentPreloadOpen;
 extern std::atomic<bool> g_resetScreenPositionRequested;
 extern std::atomic<bool> g_setScreenTransformRequested;
-extern std::atomic<bool> g_bedModeEnabled;
-extern std::atomic<int32_t> g_dominantHandMode;
-extern std::atomic<bool> g_recenterRequested;
-extern std::atomic<float> g_screenCurvature;
-extern std::atomic<bool> g_screenCurvatureDirty;
 extern std::atomic<float> g_requestedScreenPosX;
 extern std::atomic<float> g_requestedScreenPosY;
 extern std::atomic<float> g_requestedScreenPosZ;
 extern std::atomic<float> g_requestedScreenScaleX;
 extern std::atomic<float> g_requestedScreenScaleY;
 extern "C" bool get_hand_tracking_enabled();
+extern "C" int32_t sync_calibration_thumbstick(int32_t enabled, float axis);
 
-// Aspect the video screen is shown with: the viewer's forced shape, else the video's display aspect (visible size,
-// sample aspect ratio and stereo packing).
-inline float VideoContentAspect(const AppState& state) {
-    return vrplayer::ResolveScreenAspect(
-        vrplayer::CalculateContentAspectRatio(state.videoWidth, state.videoHeight, state.screenMode, state.videoSar),
-        state.screenAspect);
-}
-
-// Aspect of the content currently on the virtual screen (photo, else video, else 16:9).
-inline float CurrentScreenContentAspect(const AppState& state) {
-    if (state.photoActive && state.photoWidth > 0 && state.photoHeight > 0) {
-        return vrplayer::CalculateContentAspectRatio(state.photoWidth, state.photoHeight, state.photoScreenMode);
-    }
-    if (state.videoWidth > 0 && state.videoHeight > 0) {
-        return VideoContentAspect(state);
-    }
-    return vrplayer::kDefaultAspectRatio;
-}
-
-// Visible screen scale for the given content aspect: fitted inside the user's 16:9 bounding box when the
-// user chose a size, otherwise inside the environment's default bounds.
-inline vrplayer::ScreenScale ComputeScreenFit(const AppState& state, float aspect) {
-    return state.userCustomScreenScale
-        ? vrplayer::ComputeUserBoundFit(aspect, state.userScreenBoundWidth)
-        : vrplayer::ComputeFitBounds(aspect, state.baseScaleX, state.baseScaleY);
-}
-
-// Persists the screen pose together with the bounding box width (never the aspect-fitted scale), so a
-// vertical video does not overwrite the saved size with a shrunken fit. Skips during environment
-// transitions and tags the payload with state.currentEnvironmentId so a previous room's scale/position
-// can never leak into Void or another room.
-inline void NotifyScreenTransformChanged(AppState& state, const XrVector3f& pos) {
-    if (::g_environmentChangeRequested.load() ||
-        state.envTransitionPhase != EnvironmentTransitionPhase::IDLE) {
-        return;
-    }
-    const float scaleX = state.userCustomScreenScale ? state.userScreenBoundWidth : state.baseScaleX;
-    const float scaleY = scaleX * (9.0f / 16.0f);
+inline void NotifyScreenTransformChanged(AppState& state, const XrVector3f& pos, float scaleX, float scaleY) {
     if (!state.app || !state.app->activity || !state.app->activity->vm) return;
     JNIEnv* env = nullptr;
     state.app->activity->vm->AttachCurrentThread(&env, nullptr);
@@ -66,38 +34,11 @@ inline void NotifyScreenTransformChanged(AppState& state, const XrVector3f& pos)
     jclass vrActivityClass = env->GetObjectClass(state.app->activity->clazz);
     if (vrActivityClass) {
         jmethodID method = env->GetStaticMethodID(
-            vrActivityClass,
-            "onNativeScreenTransformChanged",
-            "(Lcom/tucavr/VRActivity;Ljava/lang/String;FFFFF)V");
+            vrActivityClass, "onNativeScreenTransformChanged", "(Lcom/tucavr/VRActivity;FFFFF)V");
         if (method) {
-            jstring jEnvId = env->NewStringUTF(state.currentEnvironmentId.c_str());
             env->CallStaticVoidMethod(
-                vrActivityClass, method, state.app->activity->clazz, jEnvId,
+                vrActivityClass, method, state.app->activity->clazz,
                 pos.x, pos.y, pos.z, scaleX, scaleY);
-            if (jEnvId) env->DeleteLocalRef(jEnvId);
-        }
-        env->DeleteLocalRef(vrActivityClass);
-    }
-}
-
-// Notifies Kotlin that C++ recentered/reset the current environment's screen transform so
-// ScreenTransformStore does not restore a stale custom offset on the next environment switch or launch.
-inline void NotifyScreenTransformReset(AppState& state) {
-    if (!state.app || !state.app->activity || !state.app->activity->vm) return;
-    JNIEnv* env = nullptr;
-    state.app->activity->vm->AttachCurrentThread(&env, nullptr);
-    if (!env) return;
-
-    jclass vrActivityClass = env->GetObjectClass(state.app->activity->clazz);
-    if (vrActivityClass) {
-        jmethodID method = env->GetStaticMethodID(
-            vrActivityClass,
-            "onNativeScreenTransformReset",
-            "(Lcom/tucavr/VRActivity;Ljava/lang/String;)V");
-        if (method) {
-            jstring jEnvId = env->NewStringUTF(state.currentEnvironmentId.c_str());
-            env->CallStaticVoidMethod(vrActivityClass, method, state.app->activity->clazz, jEnvId);
-            if (jEnvId) env->DeleteLocalRef(jEnvId);
         }
         env->DeleteLocalRef(vrActivityClass);
     }
@@ -135,7 +76,6 @@ inline void FireHaptic(AppState& state, XrPath hand, float amplitude, XrDuration
 constexpr XrVector3f kBaseModalPos = {0.0f, 1.35f, -1.35f};
 constexpr float kModalPanelScaleX = 1.2f;
 constexpr float kModalPanelScaleY = 0.9f;
-constexpr float kModalDockedDistance = 2.4f;
 
 // Transforms de cena computados uma vez por frame e compartilhados entre
 // UpdateInteraction (hit-test) e DrawUiQuads (render) — antes cada um
@@ -148,29 +88,24 @@ struct SceneTransforms {
     Mat4 uiModelNoScale;
     XrVector3f uiCenter;
     XrVector3f uiNormal;
-    XrQuaternionf uiOrientation;
 
     Mat4 controlsModelNoScale;
     XrVector3f controlsCenter;
     XrVector3f controlsNormal;
-    XrQuaternionf controlsOrientation;
 
     Mat4 modalModelNoScale;
     XrVector3f modalCenter;
     XrVector3f modalNormal;
     float modalYaw;
-    XrQuaternionf modalOrientation;
 
     Mat4 screenModelNoScale;
     XrVector3f screenCenter;
     XrVector3f screenNormal;
-    XrQuaternionf screenOrientation;
 
     Mat4 browserModelNoScale;
     XrVector3f browserCenter;
     XrVector3f browserNormal;
     float browserYaw;
-    XrQuaternionf browserOrientation;
 };
 
 // Inicializa/reseta a pose do navegador. Deve rodar uma vez por frame antes de
@@ -193,129 +128,59 @@ inline void UpdateBrowserPose(AppState& state) {
 inline SceneTransforms ComputeSceneTransforms(const AppState& state, const XrVector3f& headCenter) {
     SceneTransforms t{};
 
-    // Anchor position: in Bed Mode (3DoF reclined), anchor is dynamically tracked to user's head position.
-    // In standard cinema mode (bedModeEnabled == false), anchor is rigidly fixed at the recentered world position,
-    // preserving natural 6DoF head parallax relative to the virtual theater room.
-    const XrVector3f sceneAnchor = state.bedModeEnabled
-        ? headCenter
-        : Vec3Add(state.sceneTranslationOffset, {0.0f, 1.5f, 0.0f});
-
-    // UI: billboard - always facing the head
+    // UI: billboard - sempre virado pra cabeca (mesma logica do GLES:
+    // vr_player_app.cpp, calculo de uiYaw a partir de toHead).
     XrVector3f baseUiPos = {0.0f, 1.36f, -state.uiCylinderRadius};
-    XrVector3f worldUiPos = vrplayer::BasePointToWorld(baseUiPos, sceneAnchor, state.sceneOrientationMatrix);
+    XrVector3f worldUiPos = Vec3Add(state.sceneTranslationOffset, Vec3RotateY(baseUiPos, state.sceneYawOffset));
     XrVector3f toHead = Vec3Sub(headCenter, worldUiPos);
     toHead.y = 0.0f;
     float toHeadLen = sqrtf(toHead.x * toHead.x + toHead.z * toHead.z);
     float uiYaw = (toHeadLen > 1e-4f) ? atan2f(toHead.x / toHeadLen, toHead.z / toHeadLen) : state.sceneYawOffset;
-    Mat4 uiRot = state.bedModeEnabled ? state.sceneOrientationMatrix : Mat4RotationY(uiYaw);
-    t.uiModelNoScale = Mat4Multiply(Mat4Translation(worldUiPos.x, worldUiPos.y, worldUiPos.z), uiRot);
+    t.uiModelNoScale = Mat4Multiply(Mat4Translation(worldUiPos.x, worldUiPos.y, worldUiPos.z), Mat4RotationY(uiYaw));
     t.uiCenter = worldUiPos;
-    t.uiNormal = vrplayer::Mat4TransformVector(uiRot, {0.0f, 0.0f, 1.0f});
-    t.uiOrientation = QuatFromMat4(uiRot);
+    t.uiNormal = Vec3RotateY({0.0f, 0.0f, 1.0f}, uiYaw);
 
-    // Controls: follows scene orientation (recenter) plus fixed pitch
-    XrVector3f worldControlsPos = vrplayer::ComputeControlsCenter3DoF(sceneAnchor, state.sceneOrientationMatrix, kBaseControlsPos);
-    Mat4 controlsRot = vrplayer::ComputeControlsRotation3DoF(state.sceneOrientationMatrix, kControlsPitch);
-    t.controlsModelNoScale = Mat4Multiply(Mat4Translation(worldControlsPos.x, worldControlsPos.y, worldControlsPos.z), controlsRot);
+    // Controles: segue o yaw da cena (recenter) mais uma inclinacao fixa.
+    XrVector3f worldControlsPos = vrplayer::ComputeControlsCenter(state.sceneTranslationOffset, state.sceneYawOffset, kBaseControlsPos);
+    t.controlsModelNoScale = vrplayer::ComputeControlsModelNoScale(worldControlsPos, state.sceneYawOffset, kControlsPitch);
     t.controlsCenter = worldControlsPos;
+    // RotationX(kControlsPitch).Transform(0,0,1) = (0, -sin(pitch), cos(pitch))
+    // (ver convencao de Mat4RotationX em vk_math.h), depois rotacionado pelo yaw da cena.
     XrVector3f pitchedNormal = {0.0f, -sinf(kControlsPitch), cosf(kControlsPitch)};
-    t.controlsNormal = vrplayer::Mat4TransformVector(state.sceneOrientationMatrix, pitchedNormal);
-    t.controlsOrientation = QuatFromMat4(controlsRot);
+    t.controlsNormal = Vec3RotateY(pitchedNormal, state.sceneYawOffset);
 
-    // Modal (3rd front quad): aligned with video screen and controls at scene center,
-    // or docked at a lateral azimuth that clears the Home and the browser when modalDocked is active (#99, #298).
+    // Modal (3o Quad frontal): alinhado com a tela de video e controles no centro da cena,
+    // ou ancorado em azimute lateral (~38°) quando modalDocked estiver ativo (#99).
     XrVector3f localModalPos = kBaseModalPos;
     float modalYaw = state.sceneYawOffset;
-    Mat4 modalRot = state.sceneOrientationMatrix;
     if (state.modalDocked) {
         float rad = state.modalDockedAzimuth * (3.14159265358979323846f / 180.0f);
-        localModalPos = { kModalDockedDistance * sinf(rad), 1.35f, -kModalDockedDistance * cosf(rad) };
+        localModalPos = { 2.4f * sinf(rad), 1.35f, -2.4f * cosf(rad) };
         modalYaw = state.sceneYawOffset - rad;
-        modalRot = Mat4Multiply(state.sceneOrientationMatrix, Mat4RotationY(-rad));
     }
-    XrVector3f worldModalPos = vrplayer::BasePointToWorld(localModalPos, sceneAnchor, state.sceneOrientationMatrix);
+    XrVector3f worldModalPos = Vec3Add(state.sceneTranslationOffset, Vec3RotateY(localModalPos, state.sceneYawOffset));
     t.modalModelNoScale = Mat4Multiply(
         Mat4Translation(worldModalPos.x, worldModalPos.y, worldModalPos.z),
-        modalRot
+        Mat4RotationY(modalYaw)
     );
     t.modalCenter = worldModalPos;
-    t.modalNormal = vrplayer::Mat4TransformVector(modalRot, {0.0f, 0.0f, 1.0f});
+    t.modalNormal = Vec3RotateY({0.0f, 0.0f, 1.0f}, modalYaw);
     t.modalYaw = modalYaw;
-    t.modalOrientation = QuatFromMat4(modalRot);
 
-    // Virtual screen: position and scale adjustable via thumbstick (Stage 6)
-    XrVector3f worldScreenPos = vrplayer::BasePointToWorld(state.screenPosition, sceneAnchor, state.sceneOrientationMatrix);
-    t.screenModelNoScale = Mat4Multiply(Mat4Translation(worldScreenPos.x, worldScreenPos.y, worldScreenPos.z), state.sceneOrientationMatrix);
+    // Tela virtual: posicao/escala ajustaveis via thumbstick (Estagio 6).
+    XrVector3f worldScreenPos = Vec3Add(state.sceneTranslationOffset, Vec3RotateY(state.screenPosition, state.sceneYawOffset));
+    t.screenModelNoScale = Mat4Multiply(Mat4Translation(worldScreenPos.x, worldScreenPos.y, worldScreenPos.z), Mat4RotationY(state.sceneYawOffset));
     t.screenCenter = worldScreenPos;
-    t.screenNormal = vrplayer::Mat4TransformVector(state.sceneOrientationMatrix, {0.0f, 0.0f, 1.0f});
-    t.screenOrientation = state.sceneOrientation;
+    t.screenNormal = Vec3RotateY({0.0f, 0.0f, 1.0f}, state.sceneYawOffset);
 
-    // Browser: position in scene coordinates (follows recenter)
+    // Navegador: posicao em coordenadas da cena (acompanha o recenter) e billboard para a cabeca, como o Home.
     const XrVector3f browserLocal = state.browserPoseInitialized ? state.browserPosition : vrplayer::kBrowserSpawnLocalPosition;
-    t.browserCenter = vrplayer::BrowserLocalToWorld3DoF(browserLocal, sceneAnchor, state.sceneOrientationMatrix);
+    t.browserCenter = vrplayer::BrowserLocalToWorld(browserLocal, state.sceneTranslationOffset, state.sceneYawOffset);
     t.browserYaw = vrplayer::BillboardYaw(t.browserCenter, headCenter, state.sceneYawOffset);
-    Mat4 browserRot = state.bedModeEnabled ? state.sceneOrientationMatrix : Mat4RotationY(t.browserYaw);
-    t.browserModelNoScale = Mat4Multiply(Mat4Translation(t.browserCenter.x, t.browserCenter.y, t.browserCenter.z), browserRot);
-    t.browserNormal = vrplayer::Mat4TransformVector(browserRot, {0.0f, 0.0f, 1.0f});
-    t.browserOrientation = QuatFromMat4(browserRot);
+    t.browserModelNoScale = Mat4Multiply(Mat4Translation(t.browserCenter.x, t.browserCenter.y, t.browserCenter.z), Mat4RotationY(t.browserYaw));
+    t.browserNormal = Vec3RotateY({0.0f, 0.0f, 1.0f}, t.browserYaw);
 
     return t;
-}
-
-// Head distance to each panel's surface center: the key that orders the UI composition layers.
-// UpdateInteraction and the layer submission both use it, so input and drawing agree on which panel
-// is in front.
-inline vrplayer::PerPanel PanelDistancesToHead(const SceneTransforms& scene, const XrVector3f& headCenter) {
-    vrplayer::PerPanel d;
-    d.ui = Vec3Length(Vec3Sub(scene.uiCenter, headCenter));
-    d.controls = Vec3Length(Vec3Sub(scene.controlsCenter, headCenter));
-    d.browser = Vec3Length(Vec3Sub(scene.browserCenter, headCenter));
-    d.modal = Vec3Length(Vec3Sub(scene.modalCenter, headCenter));
-    return d;
-}
-
-// Full Stats pins the Home panel up, so hiding the panels has to close it too or the Home fades back
-// in on the next frame. The flag is cleared here at once; Kotlin removes the view and confirms it.
-inline void DismissFullStatsFromNative(AppState& state) {
-    state.statsFullActive = false;
-    ::g_statsFullActive.store(false);
-    if (!state.app || !state.app->activity || !state.app->activity->vm) return;
-    JNIEnv* env = nullptr;
-    state.app->activity->vm->AttachCurrentThread(&env, nullptr);
-    if (!env) return;
-    jclass vrActivityClass = env->GetObjectClass(state.app->activity->clazz);
-    if (vrActivityClass) {
-        jmethodID method = env->GetStaticMethodID(vrActivityClass, "dismissFullStatsFromNative", "(Lcom/tucavr/VRActivity;)V");
-        if (method) {
-            env->CallStaticVoidMethod(vrActivityClass, method, state.app->activity->clazz);
-        } else {
-            env->ExceptionClear();
-        }
-        env->DeleteLocalRef(vrActivityClass);
-    }
-}
-
-// B/Y (when the Home did not consume it as back) and the Menu short press.
-inline void ApplyPanelToggle(AppState& state, vrplayer::PanelToggle toggle) {
-    if (toggle == vrplayer::PanelToggle::Hide) {
-        if (state.statsFullActive) {
-            DismissFullStatsFromNative(state);
-        }
-        state.uiIdleTime = kUiAutoHideSeconds;
-        state.controlsIdleTime = kUiAutoHideSeconds;
-        state.controlsAlpha = 0.0f;
-        state.uiAlpha = 0.0f;
-        state.controlsExplicitlyDismissed = true;
-        state.dismissRayDir = state.lastRayDir;
-    } else if (toggle == vrplayer::PanelToggle::Show) {
-        state.uiIdleTime = 0.0f;
-        state.uiAlpha = 1.0f;
-        if (vrplayer::ControlsMayShow(state.hasActiveMedia, state.browserActive, state.statsFullActive)) {
-            state.controlsIdleTime = 0.0f;
-            state.controlsAlpha = 1.0f;
-            state.controlsExplicitlyDismissed = false;
-        }
-    }
 }
 
 inline void SetupOpenXrInputs(AppState& state) {
@@ -456,6 +321,38 @@ inline void AttachInputsToSession(AppState& state) {
     OXR(xrCreateActionSpace(state.session, &actionSpaceInfo, &state.aimSpaces[1]));
 }
 
+// `transformNoScale` PRECISA ser rigida (so rotacao+translacao, sem escala):
+// Mat4RigidInverse assume isso (usa a transposta da rotacao como inversa, o
+// que so vale para matrizes ortonormais). A escala visual do painel entra
+// via scaleX/scaleY, dividindo o ponto ja em espaco local — matematicamente
+// equivalente a ter a escala embutida na matriz (o parametro `t` da
+// interseccao raio-plano nao depende da escala do objeto, so do plano em
+// espaco de mundo), mas sem quebrar a premissa da inversa rigida.
+inline float rayHitsQuad(const Mat4& transformNoScale, const XrVector3f& normal, const XrVector3f& center,
+                         float scaleX, float scaleY,
+                         float& outU, float& outV, const XrVector3f& rayOrigin, const XrVector3f& rayDir) {
+    float dotDir = normal.x*rayDir.x + normal.y*rayDir.y + normal.z*rayDir.z;
+    if (fabs(dotDir) <= 0.001f) return -1.0f;
+    XrVector3f toCenter = {center.x - rayOrigin.x, center.y - rayOrigin.y, center.z - rayOrigin.z};
+    float t = (normal.x*toCenter.x + normal.y*toCenter.y + normal.z*toCenter.z) / dotDir;
+    if (t <= 0.0f) return -1.0f;
+    XrVector3f hitPoint = {rayOrigin.x + rayDir.x * t, rayOrigin.y + rayDir.y * t, rayOrigin.z + rayDir.z * t};
+
+    Mat4 inv = Mat4RigidInverse(transformNoScale);
+    float localX = inv.m[0]*hitPoint.x + inv.m[4]*hitPoint.y + inv.m[8]*hitPoint.z + inv.m[12];
+    float localY = inv.m[1]*hitPoint.x + inv.m[5]*hitPoint.y + inv.m[9]*hitPoint.z + inv.m[13];
+    localX /= scaleX;
+    localY /= scaleY;
+
+    // Boundaries: -0.5 a 0.5 porque o quad local (sem escala) e 1x1.
+    if (localX < -0.5f || localX > 0.5f || localY < -0.5f || localY > 0.5f) return -1.0f;
+
+    outU = localX + 0.5f;
+    outV = 0.5f - localY;
+    return t;
+}
+
+
 inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVector3f headCenter,
                                const XrQuaternionf& headOrientation) {
     XrActiveActionSet activeActionSet{};
@@ -501,16 +398,18 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         state.rightHandFilter.Reset();
         if (state.handTrackingActive && state.isScreenGrabbed) {
             state.isScreenGrabbed = false;
-            NotifyScreenTransformChanged(state, state.screenPosition);
+            NotifyScreenTransformChanged(state, state.screenPosition, state.screenScaleX, state.screenScaleY);
         }
         state.handTrackingActive = false;
     }
 
     if (controllerActive) {
         state.handTrackingActive = false;
-        const auto dominantMode = vrplayer::SanitizeDominantHandMode(::g_dominantHandMode.load());
-        useLeft = vrplayer::ShouldUseLeftPointer(dominantMode, leftTracked, rightTracked,
-                                                 triggerL.currentState == XR_TRUE);
+        // Mesma preferencia do caminho GLES (vr_player_app.cpp): usa a
+        // esquerda se ela estiver rastreada e (a direita nao estiver rastreada
+        // OU o trigger esquerdo estiver pressionado) — deixa o usuario apontar
+        // com a mao que estiver usando ativamente.
+        useLeft = leftTracked && (!rightTracked || triggerL.currentState == XR_TRUE);
         const XrSpaceLocation& spaceLocation = useLeft ? locL : locR;
         currTrigger = (useLeft ? triggerL.currentState : triggerR.currentState) == XR_TRUE;
 
@@ -552,8 +451,8 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
         if (validL || validR) {
             state.handTrackingActive = true;
-            const auto dominantMode = vrplayer::SanitizeDominantHandMode(::g_dominantHandMode.load());
-            bool useLeftHand = vrplayer::ShouldUseLeftPointer(dominantMode, validL, validR, handOutL.isPinching);
+            // Preferência pela mão direita, exceto se a esquerda estiver ativamente pinçando ou a direita não tiver raio
+            bool useLeftHand = validL && (!validR || handOutL.isPinching);
             const auto& activeHandOut = useLeftHand ? handOutL : handOutR;
 
             state.hasRay = activeHandOut.hasRay;
@@ -565,7 +464,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
             // T5.5: Mapeamento de gestos de palma (Palm Up = mostrar controles, Palm Down = ocultar)
             if (activeHandOut.isPalmUp) {
-                if (vrplayer::ControlsMayShow(state.hasActiveMedia, state.browserActive, state.statsFullActive)) {
+                if (state.hasActiveMedia) {
                     state.controlsIdleTime = 0.0f;
                     state.controlsAlpha = 1.0f;
                     state.controlsExplicitlyDismissed = false;
@@ -618,15 +517,11 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         state.isScreenGrabbed = false;
     }
 
+    state.modalDocked = ::g_modalDocked.load();
+    state.modalDockedAzimuth = ::g_modalDockedAzimuth.load();
     state.statsFullActive = ::g_statsFullActive.load();
     state.uiCylinderRadius = ::g_uiCylinderRadius.load();
     state.uiCylinderCentralAngle = ::g_uiCylinderCentralAngle.load();
-    state.modalDocked = ::g_modalDocked.load();
-    // The docked panel (Compact Stats) moves out past the Home's configurable width and the browser's
-    // spawn width, so neither covers it nor is covered by it.
-    state.modalDockedAzimuth = vrplayer::ClearDockedAzimuthDeg(
-        ::g_modalDockedAzimuth.load(), kModalPanelScaleX, kModalDockedDistance,
-        0.5f * std::max(state.uiCylinderCentralAngle, kBrowserCylinderCentralAngle));
     state.byButtonAsBack = ::g_byButtonAsBack.load();
     state.hoverHapticsEnabled = ::g_hoverHapticsEnabled.load();
 
@@ -641,17 +536,17 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     SceneTransforms scene = ComputeSceneTransforms(state, headCenter);
 
     float uu = 0, vu = 0, uc = 0, vc = 0, um = 0, vm = 0, ub = 0, vb = 0;
-    float tUi = (state.hasRay && vrplayer::ResolvePanelLayerFade(state.uiAlpha, state.supportsColorScaleBias).submit)
+    float tUi = (state.hasRay && state.uiAlpha > 0.01f)
         ? rayHitsCylinder(scene.uiModelNoScale, state.uiCylinderRadius, state.uiCylinderCentralAngle,
                           (float)kUiTexWidth / (float)kUiTexHeight,
                           uu, vu, state.lastRayOrigin, state.lastRayDir)
         : -1.0f;
-    float tControls = (state.hasRay && vrplayer::ResolvePanelLayerFade(state.controlsAlpha, state.supportsColorScaleBias).submit)
+    float tControls = (state.hasRay && state.controlsAlpha > 0.01f)
         ? rayHitsCylinder(scene.controlsModelNoScale, kControlsCylinderRadius, kControlsCylinderCentralAngle,
                           (float)kControlsTexWidth / (float)kControlsTexHeight,
                           uc, vc, state.lastRayOrigin, state.lastRayDir)
         : -1.0f;
-    float tModal = (state.hasRay && vrplayer::ResolvePanelLayerFade(state.modalAlpha, state.supportsColorScaleBias).submit)
+    float tModal = (state.hasRay && state.modalAlpha > 0.01f)
         ? rayHitsQuad(scene.modalModelNoScale, scene.modalNormal, scene.modalCenter,
                       kModalPanelScaleX, kModalPanelScaleY, um, vm, state.lastRayOrigin, state.lastRayDir)
         : -1.0f;
@@ -683,10 +578,8 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             state.lastHitDist = -1.0f;
         }
     } else {
-        float effectiveModalT = (state.modalActive && state.modalDocked) ? tModal : -1.0f;
-        const vrplayer::PanelLayerOrder order =
-            vrplayer::OrderPanelsBackToFront(PanelDistancesToHead(scene, headCenter));
-        switch (vrplayer::PickFrontmostPanel(order, {tUi, tControls, tBrowser, effectiveModalT})) {
+        float effectiveModalT = (state.modalActive && state.modalDocked && state.modalAlpha > 0.01f) ? tModal : -1.0f;
+        switch (vrplayer::PickNearestPanel(tUi, tControls, tBrowser, effectiveModalT)) {
             case vrplayer::Panel::Browser:
                 currentHitPanel = 4; hitU = ub; hitV = vb;
                 state.lastHitDist = tBrowser;
@@ -763,26 +656,18 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     // kUiAutoHideSeconds -> fade out. Suprime o auto-hide do Home enquanto o
     // teclado nativo estiver ativo — mesmo motivo do GLES: com o teclado
     // aberto o raio aponta pro overlay do sistema, nao mais pro quad.
-    const bool screenActive = vrplayer::IsScreenInteractive(state.hasActiveMedia, state.photoActive);
     float su = 0, sv = 0;
     float tScreen = -1.0f;
     bool hitScreen = false;
-    if (screenActive) {
-        if (IsSphereMode(state.screenMode)) {
-            // In spherical mode (180 deg SBS / 360 deg), any forward-pointing controller ray keeps controls visible
-            const Mat4 sphereRot = state.bedModeEnabled ?
-                Mat4Multiply(state.sceneOrientationMatrix, Mat4RotationY(state.videoSphereYawOffset)) :
-                Mat4RotationY(state.sceneYawOffset + state.videoSphereYawOffset);
-            XrVector3f sphereFwd = vrplayer::ExtractForwardVector(sphereRot);
-            hitScreen = state.hasRay && (Vec3Dot(state.lastRayDir, sphereFwd) > 0.1f);
-        } else {
-            if (state.hasRay) {
-                const float effectiveCurvature = state.photoActive ? 0.0f : state.screenCurvature;
-                tScreen = rayHitsScreen(scene.screenModelNoScale, scene.screenNormal, scene.screenCenter,
-                                      state.screenScaleX, state.screenScaleY, effectiveCurvature, su, sv,
-                                      state.lastRayOrigin, state.lastRayDir);
-                hitScreen = (tScreen > 0.0f);
-            }
+    if (IsSphereMode(state.screenMode)) {
+        // No modo esférico (180° SBS / 360°), qualquer raio do controle apontado para frente mantém os controles visíveis
+        hitScreen = state.hasRay && (state.lastRayDir.z < -0.1f);
+    } else {
+        if (state.hasRay) {
+            tScreen = rayHitsQuad(scene.screenModelNoScale, scene.screenNormal, scene.screenCenter,
+                                  state.screenScaleX, state.screenScaleY, su, sv,
+                                  state.lastRayOrigin, state.lastRayDir);
+            hitScreen = (tScreen > 0.0f);
         }
     }
     state.isHoveringScreen = hitScreen && (currentHitPanel == 0) && !state.modalActive;
@@ -800,7 +685,8 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         }
     }
     if (::g_requestControlsPanelVisible.exchange(false)) {
-        if (vrplayer::ControlsMayShow(state.hasActiveMedia, state.browserActive, state.statsFullActive)) {
+        ::g_silentPreloadOpen.store(false);
+        if (state.hasActiveMedia) {
             state.controlsIdleTime = 0.0f;
             state.controlsAlpha = 1.0f;
             state.controlsExplicitlyDismissed = false;
@@ -809,6 +695,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
     bool isPlaying = get_playback_is_playing() != 0;
     if (isPlaying && !state.prevIsPlaying) {
+        ::g_silentPreloadOpen.store(false);
         state.uiIdleTime = kUiAutoHideSeconds;
         state.uiAlpha = 0.0f;
     }
@@ -836,16 +723,11 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     //   foram explicitamente dispensados (controlsExplicitlyDismissed), apontar para a tela (hitScreen)
     //   NÃO reseta o idle time.
     // - Se o vídeo estiver pausado, mantém visível a menos que o usuário tenha dispensado explicitamente.
-    vrplayer::ControlsActivity controlsActivity;
-    controlsActivity.hasActiveMedia = state.hasActiveMedia;
-    controlsActivity.isPlaying = isPlaying;
-    controlsActivity.hitScreen = hitScreen;
-    controlsActivity.hoveringControls = (currentHitPanel == 2);
-    controlsActivity.touchHeldOnControls = state.isTouchDown && state.activePanel == 2;
-    controlsActivity.controllerStationary = state.isControllerStationary;
-    controlsActivity.explicitlyDismissed = state.controlsExplicitlyDismissed;
+    bool activeScreenHover = hitScreen && !state.isControllerStationary && !state.controlsExplicitlyDismissed;
+    bool activePanelHover = (currentHitPanel == 2) && !state.controlsExplicitlyDismissed && (!state.isControllerStationary || !isPlaying);
+    bool keepPausedVisible = state.hasActiveMedia && (!isPlaying || ::g_syncCalibrationMode.load()) && !state.controlsExplicitlyDismissed && !::g_silentPreloadOpen.load();
 
-    if (vrplayer::ControlsInteractionActive(controlsActivity)) {
+    if (state.hasActiveMedia && (activePanelHover || activeScreenHover || keepPausedVisible)) {
         state.controlsIdleTime = 0.0f;
     } else {
         state.controlsIdleTime += dt;
@@ -854,29 +736,20 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     // Quando o controle for solto em repouso sobre uma superfície durante a reprodução,
     // o auto-hide dos controles e da UI acelera para 1.0s (somando ~1.35s total com o fade-out).
     constexpr float kUiAutoHideStationarySeconds = 1.0f;
-    float effectiveControlsTimeout =
-        vrplayer::ControlsAutoHideTimeout(controlsActivity, kUiAutoHideSeconds, kUiAutoHideStationarySeconds);
+    float effectiveControlsTimeout = (state.isControllerStationary && isPlaying) ? kUiAutoHideStationarySeconds : kUiAutoHideSeconds;
     float effectiveUiTimeout = (state.isControllerStationary && isVideoPlaying) ? kUiAutoHideStationarySeconds : kUiAutoHideSeconds;
 
-    vrplayer::PanelVisibilityInput visibility;
-    visibility.uiAwake = state.uiIdleTime < effectiveUiTimeout;
-    visibility.controlsAwake = state.controlsIdleTime < effectiveControlsTimeout;
-    visibility.hasActiveMedia = state.hasActiveMedia;
-    visibility.browserActive = state.browserActive;
-    visibility.statsFullActive = state.statsFullActive;
-    visibility.colorScaleBiasSupported = state.supportsColorScaleBias;
-    const vrplayer::PanelAlphaTargets alphaTargets = vrplayer::ResolvePanelAlphaTargets(visibility);
-    float uiTargetAlpha = alphaTargets.ui;
-    float controlsTargetAlpha = alphaTargets.controls;
+    float uiTargetAlpha = (state.uiIdleTime < effectiveUiTimeout || state.statsFullActive) ? 1.0f : 0.0f;
+    float controlsTargetAlpha = (state.hasActiveMedia && state.controlsIdleTime < effectiveControlsTimeout) ? 1.0f : 0.0f;
     if (!state.hasActiveMedia) {
+        controlsTargetAlpha = 0.0f;
         state.controlsIdleTime = kUiAutoHideSeconds;
         state.controlsAlpha = 0.0f;
     }
     float modalTargetAlpha = state.modalActive ? 1.0f : 0.0f;
     float fadeStep = (kUiFadeDuration > 0.0f) ? dt / kUiFadeDuration : 1.0f;
-    state.uiAlpha = alphaTargets.snap ? uiTargetAlpha : MoveTowards(state.uiAlpha, uiTargetAlpha, fadeStep);
-    state.controlsAlpha =
-        alphaTargets.snap ? controlsTargetAlpha : MoveTowards(state.controlsAlpha, controlsTargetAlpha, fadeStep);
+    state.uiAlpha = MoveTowards(state.uiAlpha, uiTargetAlpha, fadeStep);
+    state.controlsAlpha = MoveTowards(state.controlsAlpha, controlsTargetAlpha, fadeStep);
     state.modalAlpha = MoveTowards(state.modalAlpha, modalTargetAlpha, fadeStep);
 
     // Overlay de feedback (paridade com o GLES): mesmo fade dos paineis acima,
@@ -887,61 +760,50 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         uint32_t feedbackSeq = static_cast<uint32_t>(feedbackEvent >> 32);
         if (feedbackSeq != state.feedbackSeq) {
             state.feedbackSeq = feedbackSeq;
-            state.feedbackKind = static_cast<vrplayer::FeedbackKind>(feedbackEvent & 0xFFFFFFFFu);
+            state.feedbackKind = vrplayer::VisibleFeedbackKind(
+                static_cast<vrplayer::FeedbackKind>(feedbackEvent & 0xFFFFFFFFu));
             state.feedbackHoldTime = 0.0f;
         } else {
             state.feedbackHoldTime += dt;
         }
-        // Pause fica parado na tela (nao desaparece sozinho) — so some quando um
-        // novo evento troca state.feedbackKind (ex: play). Play/seek continuam
-        // com hold+fade normal, sao acoes pontuais, nao um estado persistente.
         float feedbackTargetAlpha = 0.0f;
-        if (state.feedbackKind == vrplayer::FeedbackKind::Pause) {
-            feedbackTargetAlpha = 1.0f;
-        } else if (state.feedbackKind != vrplayer::FeedbackKind::None &&
+        if (state.feedbackKind != vrplayer::FeedbackKind::None &&
                    state.feedbackHoldTime < vrplayer::kFeedbackHoldSeconds) {
             feedbackTargetAlpha = 1.0f;
         }
         state.feedbackAlpha = MoveTowards(state.feedbackAlpha, feedbackTargetAlpha, fadeStep);
     }
 
-    // Modo Ambiente (halo no Void) e Reactive Screen Glow (salas 3D) — independentes e suavizados
-    // via MoveTowards para evitar pops em trocas de ambiente, toggles ou cortes.
+    // Modo Ambiente (halo de luz) — gates:
+    // Passthrough (um halo colorido flutuando no quarto real do usuario quebraria a
+    // ilusao de passthrough). Convergido por MoveTowards em vez de aplicado direto —
+    // evita um "pop" visivel quando o usuario liga/desliga o toggle ou entra/sai do ambiente Void.
     {
-        const bool isSphereOrCubemap = IsSphereMode(state.screenMode) || IsCubemapMode(state.screenMode);
-        const bool isVoidEnv = (state.currentEnvironmentId == "void" || state.currentEnvironmentId.empty());
-        const auto targets = vrplayer::ResolveAmbientAndGlowIntensities(
-            get_ambient_mode_enabled() != 0,
-            get_screen_glow_intensity(),
-            vrplayer::kAmbientMaxIntensity,
-            isSphereOrCubemap,
-            state.thermalLevel,
-            state.activeVideoFrame != nullptr,
-            state.passthroughActive,
-            isVoidEnv,
-            state.envMeshLoaded);
-
-        const float haloRef = std::max(targets.voidHaloTarget, vrplayer::kAmbientMaxIntensity);
-        const float haloFadeStep =
+        const float configuredIntensity = get_screen_glow_intensity();
+        const bool is3dRoom = (state.currentEnvironmentId == "cinema" || state.currentEnvironmentId == "living_room");
+        const bool ambientGatesPass =
+            get_ambient_mode_enabled() != 0 &&
+            !IsSphereMode(state.screenMode) &&
+            !IsCubemapMode(state.screenMode) &&
+            state.thermalLevel < 2 &&
+            state.activeVideoFrame != nullptr &&
+            (state.currentEnvironmentId == "void" || is3dRoom) &&
+            !state.passthroughActive;
+        const float maxTarget = (configuredIntensity > 0.001f) ? configuredIntensity : vrplayer::kAmbientMaxIntensity;
+        const float ambientTarget = ambientGatesPass ? maxTarget : 0.0f;
+        const float ambientFadeStep =
             (vrplayer::kAmbientColorSmoothSeconds > 0.0f)
-                ? (dt / vrplayer::kAmbientColorSmoothSeconds) * haloRef
-                : haloRef;
-        state.ambientIntensity = MoveTowards(state.ambientIntensity, targets.voidHaloTarget, haloFadeStep);
-
-        const float glowRef = std::max(targets.roomGlowTarget, vrplayer::kAmbientMaxIntensity);
-        const float glowFadeStep =
-            (vrplayer::kAmbientColorSmoothSeconds > 0.0f)
-                ? (dt / vrplayer::kAmbientColorSmoothSeconds) * glowRef
-                : glowRef;
-        state.roomScreenGlowIntensity = MoveTowards(state.roomScreenGlowIntensity, targets.roomGlowTarget, glowFadeStep);
+                ? (dt / vrplayer::kAmbientColorSmoothSeconds) * maxTarget
+                : maxTarget;
+        state.ambientIntensity = MoveTowards(state.ambientIntensity, ambientTarget, ambientFadeStep);
     }
 
     // So despacha toque/hover pra um painel de fato visivel (evita "clique
     // invisivel" num painel escondido pelo auto-hide); a deteccao geometrica
     // acima continua sempre ativa pra poder trazer o painel de volta.
-    bool uiVisible = state.uiAlpha > vrplayer::kPanelLayerSwitchAlpha;
-    bool controlsVisible = state.controlsAlpha > vrplayer::kPanelLayerSwitchAlpha;
-    bool modalVisible = state.modalAlpha > vrplayer::kPanelLayerSwitchAlpha;
+    bool uiVisible = state.uiAlpha > 0.5f;
+    bool controlsVisible = state.controlsAlpha > 0.5f;
+    bool modalVisible = state.modalAlpha > 0.5f;
     bool browserVisible = state.browserHasFrame && state.browserActive;
     int dispatchHitPanel = 0;
     if (currentHitPanel == 3 && modalVisible) {
@@ -1009,16 +871,17 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     // O laser só é visível se estiver mirando em um painel interativo visível ou manipulando a tela via grab
     state.beamVisible = state.hasRay && ((dispatchHitPanel != 0 && state.lastHitDist > 0.0f) || state.isScreenGrabbed);
 
-    // Haptics follow the active pointer hand so left-dominant users feel hover/click pulses.
-    const XrPath activeHapticPath = useLeft ? leftPath : rightPath;
+    // Haptics (paridade com GLES: pulso leve no hover-enter, mais forte no
+    // click) — sempre na mao direita, igual ao FireHaptic(RightHandPath,...)
+    // do GLES (nao acompanha useLeft).
     if (dispatchHitPanel != 0 && dispatchHitPanel != state.lastHoverPanel) {
         if (state.hoverHapticsEnabled) {
-            FireHaptic(state, activeHapticPath, 0.25f, XR_MIN_HAPTIC_DURATION);
+            FireHaptic(state, rightPath, 0.25f, XR_MIN_HAPTIC_DURATION);
         }
     }
     state.lastHoverPanel = dispatchHitPanel;
     if (action == 0) {
-        FireHaptic(state, activeHapticPath, 0.6f, 20000000 /* 20ms */);
+        FireHaptic(state, rightPath, 0.6f, 20000000 /* 20ms */);
     }
 
     // --- A/X/B/Y/Menu (Estagio 6, paridade com GLES T4.4) ---
@@ -1087,7 +950,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
         if ((buttonPlayPause || triggerPlayPause) && !keyboardActive) {
             toggle_play_pause();
-            if (vrplayer::ControlsMayShow(state.hasActiveMedia, state.browserActive, state.statsFullActive)) {
+            if (state.hasActiveMedia) {
                 state.controlsIdleTime = 0.0f;
                 state.controlsAlpha = 1.0f;
                 state.controlsExplicitlyDismissed = false;
@@ -1099,9 +962,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         // 2. Se a UI principal estiver visível, chama handleBackFromNative: se tratado, mantém a UI visível.
         // 3. Se não foi tratado pela UI (ou já está na raiz), oculta os painéis (dispensa rápida).
         // 4. Se os painéis estavam ocultos, reabre-os instantaneamente.
-        // With the browser open, Home is hidden behind it, so B/Y must not navigate it back either.
-        if (((currB && !state.prevB) || (currY && !state.prevY)) && !keyboardActive && state.byButtonAsBack &&
-            !state.browserActive) {
+        if (((currB && !state.prevB) || (currY && !state.prevY)) && !keyboardActive && state.byButtonAsBack) {
             bool controlsVisible = (state.controlsAlpha > 0.05f) || (state.controlsIdleTime < kUiAutoHideSeconds);
             bool uiVisible = (state.uiAlpha > 0.05f) || (state.uiIdleTime < kUiAutoHideSeconds);
 
@@ -1121,7 +982,22 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             }
 
             if (!backHandled) {
-                ApplyPanelToggle(state, vrplayer::ResolvePanelToggle(state.browserActive, controlsVisible || uiVisible));
+                if (controlsVisible || uiVisible) {
+                    state.uiIdleTime = kUiAutoHideSeconds;
+                    state.controlsIdleTime = kUiAutoHideSeconds;
+                    state.controlsAlpha = 0.0f;
+                    state.uiAlpha = 0.0f;
+                    state.controlsExplicitlyDismissed = true;
+                    state.dismissRayDir = state.lastRayDir;
+                } else {
+                    state.uiIdleTime = 0.0f;
+                    state.uiAlpha = 1.0f;
+                    if (state.hasActiveMedia) {
+                        state.controlsIdleTime = 0.0f;
+                        state.controlsAlpha = 1.0f;
+                        state.controlsExplicitlyDismissed = false;
+                    }
+                }
             }
         }
     }
@@ -1136,17 +1012,18 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     if (currMenu) {
         state.menuHoldTime += dt;
         if (!state.recenterFiredThisHold && state.menuHoldTime >= kRecenterHoldSeconds) {
-            const auto res = vrplayer::ComputeRecenter(
-                state.bedModeEnabled, headOrientation, headCenter, 1.5f);
-            vrplayer::ApplyRecenter(state, res);
+            Mat4 headRot = Mat4FromXrPose(XrPosef{headOrientation, {0.0f, 0.0f, 0.0f}});
+            XrVector3f fwd = {-headRot.m[8], -headRot.m[9], -headRot.m[10]};
+            // Ver comentario equivalente em RenderFrame (vr_player_app_vulkan.cpp)
+            // sobre por que e -fwd.x e nao fwd.x.
+            state.sceneYawOffset = atan2f(-fwd.x, -fwd.z);
+            state.sceneTranslationOffset = headCenter;
+            state.sceneTranslationOffset.y = headCenter.y - 1.5f;
             state.screenPosition = state.defaultScreenPosition;
             state.screenScaleX = state.defaultScreenScaleX;
             state.screenScaleY = state.defaultScreenScaleY;
-            state.userCustomScreenScale = false;
             ::g_resetScreenPositionRequested.store(true);
             state.isScreenGrabbed = false;
-            state.screenGrabOffsetBase = {0.0f, 0.0f, 0.0f};
-            NotifyScreenTransformReset(state);
             state.browserPosition = vrplayer::kBrowserSpawnLocalPosition;
             state.isBrowserGrabbed = false;
             state.recenterFiredThisHold = true;
@@ -1156,7 +1033,22 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         if (state.prevMenu && !state.recenterFiredThisHold && !keyboardActive) {
             bool controlsVisible = (state.controlsAlpha > 0.05f) || (state.controlsIdleTime < kUiAutoHideSeconds);
             bool uiVisible = (state.uiAlpha > 0.05f) || (state.uiIdleTime < kUiAutoHideSeconds);
-            ApplyPanelToggle(state, vrplayer::ResolvePanelToggle(state.browserActive, controlsVisible || uiVisible));
+            if (controlsVisible || uiVisible) {
+                state.uiIdleTime = kUiAutoHideSeconds;
+                state.controlsIdleTime = kUiAutoHideSeconds;
+                state.controlsAlpha = 0.0f;
+                state.uiAlpha = 0.0f;
+                state.controlsExplicitlyDismissed = true;
+                state.dismissRayDir = state.lastRayDir;
+            } else {
+                state.uiIdleTime = 0.0f;
+                state.uiAlpha = 1.0f;
+                if (state.hasActiveMedia) {
+                    state.controlsIdleTime = 0.0f;
+                    state.controlsAlpha = 1.0f;
+                    state.controlsExplicitlyDismissed = false;
+                }
+            }
         }
         state.menuHoldTime = 0.0f;
         state.recenterFiredThisHold = false;
@@ -1248,7 +1140,6 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             stats.netMBs = state.netMBs;
             stats.videoQueueDepth = state.videoQueueDepth;
             stats.videoPresentationPending = state.videoPresentationPending;
-            stats.bufferedAheadSec = get_buffered_ahead_sec();
             stats.seekLatencyMs = get_last_seek_latency_ms();
             stats.smoothedFps = state.smoothedFps;
             stats.lastFrameMs = state.lastFrameMs;
@@ -1291,7 +1182,6 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             stats.displayRefreshRate = state.displayRefreshRate;
             stats.avDriftMs = get_last_av_drift_ms();
             stats.netLastFetchMs = get_network_last_block_fetch_ms();
-            stats.netBlockMBs = get_network_last_block_mibs();
             stats.netBlocksFetched = get_network_blocks_fetched();
             stats.netBlocksDiscarded = get_network_blocks_discarded();
             stats.foveationEnabled = (int)get_foveation_enabled();
@@ -1299,7 +1189,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             stats.spatialHeadTracking = (int)get_spatial_audio_head_tracking();
             stats.playbackSpeed = get_playback_speed();
             stats.audioVolume = get_video_volume();
-            stats.audioTrackIndex = (int)get_audio_track_index();
+            stats.audioTrackIndex = 0;
             stats.audioTrackCount = (int)get_audio_track_count();
             stats.subtitleTrackIndex = get_subtitle_track();
             stats.subtitleOffsetMs = (int32_t)get_subtitle_offset_ms();
@@ -1335,7 +1225,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
             stats.perfDeviceCpuUtilWorst = state.perfDeviceCpuUtilWorst;
             stats.perfDeviceGpuUtil = state.perfDeviceGpuUtil;
 
-            // F5 G2: histograma de frame time (contadores cumulativos desde o inicio do video atual).
+            // F5 G2: histograma de frame time (contadores cumulativos desde o inicio da sessao).
             stats.histBucket0 = state.frameTimeHistogram[0];
             stats.histBucket1 = state.frameTimeHistogram[1];
             stats.histBucket2 = state.frameTimeHistogram[2];
@@ -1388,77 +1278,58 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
     XrActionStateFloat squeezeState{XR_TYPE_ACTION_STATE_FLOAT};
     xrGetActionStateFloat(state.session, &squeezeInfo, &squeezeState);
 
-    // Transformation loading requested via JNI (persistence). Kotlin sends it right after requesting the
-    // environment, so it waits for the swap: ApplyLoadedEnvironment would overwrite it with the defaults.
-    const bool environmentSettled = !::g_environmentChangeRequested.load() &&
-                                    state.envTransitionPhase == EnvironmentTransitionPhase::IDLE;
-    if (environmentSettled && ::g_setScreenTransformRequested.exchange(false)) {
+    // When Sound Sync Test mode is active, right stick horizontal adjusts audio delay directly.
+    // Otherwise keep the existing right-grip + left-stick chord fallback.
+    const bool rightStickCalib = ::g_syncCalibrationMode.load() && !state.handTrackingActive &&
+        rightStick.isActive && !state.modalActive;
+    const bool calibrationChord = !rightStickCalib && state.hasActiveMedia && !state.handTrackingActive &&
+        squeezeState.isActive && squeezeState.currentState > 0.5f &&
+        leftStick.isActive && !state.modalActive;
+    const bool calibActive = rightStickCalib || calibrationChord;
+    const float calibAxis = rightStickCalib ? rightStick.currentState.x : leftStick.currentState.x;
+    static bool suppressLeftSeekUntilNeutral = false;
+    if (calibrationChord) suppressLeftSeekUntilNeutral = true;
+    else if (!leftStick.isActive || fabsf(leftStick.currentState.x) <= 0.2f) suppressLeftSeekUntilNeutral = false;
+    static int32_t previousCalibrationMs = 0;
+    const int32_t calibrationMs = sync_calibration_thumbstick(
+        calibActive ? 1 : 0, calibAxis);
+    if (calibrationMs != previousCalibrationMs) {
+        previousCalibrationMs = calibrationMs;
+        FireHaptic(state, rightStickCalib ? rightPath : leftPath, 0.25f, 15000000);
+        JNIEnv* env = nullptr;
+        state.app->activity->vm->AttachCurrentThread(&env, nullptr);
+        if (env) {
+            jclass cls = env->GetObjectClass(state.app->activity->clazz);
+            if (cls) {
+                jmethodID method = env->GetStaticMethodID(cls, "onNativeSyncCalibrationChanged", "(Lcom/tucavr/VRActivity;I)V");
+                if (method) env->CallStaticVoidMethod(cls, method, state.app->activity->clazz, calibrationMs);
+                env->DeleteLocalRef(cls);
+            }
+        }
+    }
+
+    // Carregamento de transformação solicitado via JNI (persistência)
+    if (::g_setScreenTransformRequested.exchange(false)) {
         state.screenPosition.x = ::g_requestedScreenPosX.load();
         state.screenPosition.y = ::g_requestedScreenPosY.load();
         state.screenPosition.z = ::g_requestedScreenPosZ.load();
-        const float reqScaleX = ::g_requestedScreenScaleX.load();
-        state.userCustomScreenScale = true;
-        state.userScreenBoundWidth = reqScaleX > 0.001f ? reqScaleX : vrplayer::kDefaultBaseScreenWidth;
-
-        const auto fit = ComputeScreenFit(state, CurrentScreenContentAspect(state));
-        state.screenScaleX = fit.x;
-        state.screenScaleY = fit.y;
+        state.screenScaleX = ::g_requestedScreenScaleX.load();
+        state.screenScaleY = ::g_requestedScreenScaleY.load();
         state.isScreenGrabbed = false;
-        LOGI("Screen: position and scale loaded via JNI: pos={%.2f, %.2f, %.2f}, scale={%.2f, %.2f}",
+        LOGI("Screen: posição e escala carregadas via JNI: pos={%.2f, %.2f, %.2f}, scale={%.2f, %.2f}",
              state.screenPosition.x, state.screenPosition.y, state.screenPosition.z,
              state.screenScaleX, state.screenScaleY);
     }
 
-    // Screen position reset requested via JNI or Reset
+    // Redefinição de posição solicitada via JNI ou Reset
     if (::g_resetScreenPositionRequested.exchange(false)) {
         state.screenPosition = state.defaultScreenPosition;
         state.screenScaleX = state.defaultScreenScaleX;
         state.screenScaleY = state.defaultScreenScaleY;
-        state.userCustomScreenScale = false;
         state.isScreenGrabbed = false;
-        LOGI("Screen: position and scale reset to current environment defaults: pos={%.2f, %.2f, %.2f}, scale={%.2f, %.2f}",
+        LOGI("Screen: posição e escala redefinidas para o padrão do ambiente atual: pos={%.2f, %.2f, %.2f}, scale={%.2f, %.2f}",
              state.screenPosition.x, state.screenPosition.y, state.screenPosition.z,
              state.screenScaleX, state.screenScaleY);
-    }
-
-    // Bed Mode synchronization requested via JNI
-    bool reqBedMode = ::g_bedModeEnabled.load();
-    if (reqBedMode != state.bedModeEnabled) {
-        state.bedModeEnabled = reqBedMode;
-        if (state.bedModeEnabled) {
-            const auto res = vrplayer::ComputeRecenter(
-                true, headOrientation, headCenter, 1.5f);
-            vrplayer::ApplyRecenter(state, res);
-        } else {
-            state.sceneOrientation = QuatFromYaw(state.sceneYawOffset);
-            state.sceneOrientationMatrix = Mat4RotationY(state.sceneYawOffset);
-        }
-        LOGI("Bed Mode: %s", state.bedModeEnabled ? "ENABLED (3DoF reclined)" : "DISABLED (Yaw-only)");
-    }
-
-    // Screen curvature synchronization requested via JNI
-    if (::g_screenCurvatureDirty.exchange(false)) {
-        state.screenCurvature = ::g_screenCurvature.load();
-        LOGI("Screen: Curvature updated via JNI -> %.2f", state.screenCurvature);
-    }
-
-    // Recenter requested explicitly via JNI / UI
-    if (::g_recenterRequested.exchange(false)) {
-        const auto res = vrplayer::ComputeRecenter(
-            state.bedModeEnabled, headOrientation, headCenter, 1.5f);
-        vrplayer::ApplyRecenter(state, res);
-        state.screenPosition = state.defaultScreenPosition;
-        state.screenScaleX = state.defaultScreenScaleX;
-        state.screenScaleY = state.defaultScreenScaleY;
-        state.userCustomScreenScale = false;
-        state.isScreenGrabbed = false;
-        state.screenGrabOffsetBase = {0.0f, 0.0f, 0.0f};
-        NotifyScreenTransformReset(state);
-        state.browserPosition = vrplayer::kBrowserSpawnLocalPosition;
-        state.isBrowserGrabbed = false;
-        LOGI("Recenter executed via JNI: bedMode=%d, yaw=%.2f deg, pitch=%.2f deg",
-             (int)state.bedModeEnabled, res.yawOffset * (180.0f / 3.14159265f),
-             res.pitchOffset * (180.0f / 3.14159265f));
     }
 
     // Thumbstick scrolling on the UI (Home/Files), modal, or browser panel
@@ -1496,28 +1367,17 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         bool prevGrabbed = state.isScreenGrabbed;
         static bool s_prevDirectAdjustActive = false;
 
-        const XrVector3f sceneAnchor = state.bedModeEnabled
-            ? headCenter
-            : Vec3Add(state.sceneTranslationOffset, {0.0f, 1.5f, 0.0f});
-
         if (state.handTrackingActive) {
-            // Hand Tracking: pinching and holding aiming at the virtual screen (outside UI panels) triggers Grab & Drag
-            bool pinchGrab = screenActive && currTrigger && (currentHitPanel == 0) && !state.modalActive && !IsSphereMode(state.screenMode);
+            // T5.5: Com Hand Tracking, pinch segurado apontando para a tela virtual (fora dos painéis de UI) faz Grab & Drag
+            bool pinchGrab = currTrigger && (currentHitPanel == 0) && !state.modalActive && !IsSphereMode(state.screenMode);
             if (!state.isScreenGrabbed && pinchGrab && (tScreen > 0.0f)) {
                 state.isScreenGrabbed = true;
                 state.grabDistance = std::max(0.8f, std::min(tScreen, 8.0f));
-                if (state.hasRay) {
-                    const XrVector3f hitWorld = Vec3Add(state.lastRayOrigin, Vec3Scale(state.lastRayDir, state.grabDistance));
-                    const XrVector3f hitBase = vrplayer::WorldPointToBase(hitWorld, sceneAnchor, state.sceneOrientationMatrix);
-                    state.screenGrabOffsetBase = Vec3Sub(state.screenPosition, hitBase);
-                } else {
-                    state.screenGrabOffsetBase = {0.0f, 0.0f, 0.0f};
-                }
             } else if (state.isScreenGrabbed) {
-                if (screenActive && currTrigger && state.hasRay) {
+                if (currTrigger && state.hasRay) {
                     XrVector3f targetWorld = Vec3Add(state.lastRayOrigin, Vec3Scale(state.lastRayDir, state.grabDistance));
-                    XrVector3f targetBase = vrplayer::WorldPointToBase(targetWorld, sceneAnchor, state.sceneOrientationMatrix);
-                    state.screenPosition = Vec3Add(targetBase, state.screenGrabOffsetBase);
+                    XrVector3f relPos = Vec3Sub(targetWorld, state.sceneTranslationOffset);
+                    state.screenPosition = Vec3RotateY(relPos, -state.sceneYawOffset);
                     state.screenPosition.z = std::min(-0.8f, std::max(state.screenPosition.z, -10.0f));
                     state.screenPosition.y = std::max(0.3f, std::min(state.screenPosition.y, 3.5f));
                     state.screenPosition.x = std::max(-4.0f, std::min(state.screenPosition.x, 4.0f));
@@ -1525,13 +1385,14 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
                     state.isScreenGrabbed = false;
                 }
             }
-            if (prevGrabbed && !state.isScreenGrabbed && screenActive) {
-                NotifyScreenTransformChanged(state, state.screenPosition);
+            if (prevGrabbed && !state.isScreenGrabbed) {
+                NotifyScreenTransformChanged(state, state.screenPosition, state.screenScaleX, state.screenScaleY);
             }
         } else {
-            // Controller Touch Plus (Option B):
-            bool isAimingScreen = screenActive && (currentHitPanel == 0 && tScreen > 0.0f && !state.modalActive && !IsSphereMode(state.screenMode));
-            bool directAdjustCombo = screenActive && gripHeld && currTrigger && (currentHitPanel == 0) && !state.modalActive;
+            // Controller Touch Plus (Opção B):
+            if (rightStickCalib) sx = 0.0f;
+            bool isAimingScreen = (currentHitPanel == 0 && tScreen > 0.0f && !state.modalActive && !IsSphereMode(state.screenMode));
+            bool directAdjustCombo = gripHeld && currTrigger && (currentHitPanel == 0) && !state.modalActive;
 
             bool isAimingBrowser = (currentHitPanel == 4 && tBrowser > 0.0f && !state.modalActive);
             bool directBrowserCombo = gripHeld && currTrigger && (currentHitPanel == 4 || state.isBrowserGrabbed) && !state.modalActive;
@@ -1549,32 +1410,20 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
                     state.screenPosition.y = std::max(0.3f, std::min(state.screenPosition.y, 3.5f));
                     state.screenPosition.x = std::max(-4.0f, std::min(state.screenPosition.x, 4.0f));
                 }
-            } else if (screenActive && gripHeld && !IsSphereMode(state.screenMode) && (state.isScreenGrabbed || isAimingScreen)) {
+            } else if (gripHeld && !IsSphereMode(state.screenMode) && (state.isScreenGrabbed || isAimingScreen)) {
                 if (!state.isScreenGrabbed && isAimingScreen) {
                     state.isScreenGrabbed = true;
                     state.grabDistance = std::max(0.8f, std::min(tScreen, 8.0f));
-                    if (state.hasRay) {
-                        const XrVector3f hitWorld = Vec3Add(state.lastRayOrigin, Vec3Scale(state.lastRayDir, state.grabDistance));
-                        const XrVector3f hitBase = vrplayer::WorldPointToBase(hitWorld, sceneAnchor, state.sceneOrientationMatrix);
-                        state.screenGrabOffsetBase = Vec3Sub(state.screenPosition, hitBase);
-                    } else {
-                        state.screenGrabOffsetBase = {0.0f, 0.0f, 0.0f};
-                    }
                     FireHaptic(state, rightPath, 0.4f, 20000000 /* 20ms */);
                 }
 
                 if (state.isScreenGrabbed) {
                     if (sy != 0.0f) {
                         const float kResizeSpeedMetersPerSec = 1.2f;
-                        const float currentBound =
-                            state.userCustomScreenScale ? state.userScreenBoundWidth : state.baseScaleX;
-                        float newWidth = currentBound + sy * kResizeSpeedMetersPerSec * dt;
+                        float newWidth = state.screenScaleX + sy * kResizeSpeedMetersPerSec * dt;
                         newWidth = std::max(0.8f, std::min(newWidth, 8.0f));
-                        state.userScreenBoundWidth = newWidth;
-                        state.userCustomScreenScale = true;
-                        const auto fit = ComputeScreenFit(state, CurrentScreenContentAspect(state));
-                        state.screenScaleX = fit.x;
-                        state.screenScaleY = fit.y;
+                        state.screenScaleX = newWidth;
+                        state.screenScaleY = newWidth * (9.0f / 16.0f);
                     }
 
                     if (sx != 0.0f) {
@@ -1585,8 +1434,8 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
                     if (state.hasRay) {
                         XrVector3f targetWorld = Vec3Add(state.lastRayOrigin, Vec3Scale(state.lastRayDir, state.grabDistance));
-                        XrVector3f targetBase = vrplayer::WorldPointToBase(targetWorld, sceneAnchor, state.sceneOrientationMatrix);
-                        state.screenPosition = Vec3Add(targetBase, state.screenGrabOffsetBase);
+                        XrVector3f relPos = Vec3Sub(targetWorld, state.sceneTranslationOffset);
+                        state.screenPosition = Vec3RotateY(relPos, -state.sceneYawOffset);
                         state.screenPosition.z = std::min(-0.8f, std::max(state.screenPosition.z, -10.0f));
                         state.screenPosition.y = std::max(0.3f, std::min(state.screenPosition.y, 3.5f));
                         state.screenPosition.x = std::max(-4.0f, std::min(state.screenPosition.x, 4.0f));
@@ -1631,7 +1480,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
 
                     if (state.hasRay) {
                         XrVector3f targetWorld = Vec3Add(state.lastRayOrigin, Vec3Scale(state.lastRayDir, state.browserGrabDistance));
-                        state.browserPosition = vrplayer::BrowserWorldToLocal3DoF(targetWorld, sceneAnchor, state.sceneOrientationMatrix);
+                        state.browserPosition = vrplayer::BrowserWorldToLocal(targetWorld, state.sceneTranslationOffset, state.sceneYawOffset);
                         state.browserPosition.z = std::min(-0.8f, std::max(state.browserPosition.z, -10.0f));
                         state.browserPosition.y = std::max(0.3f, std::min(state.browserPosition.y, 3.5f));
                         state.browserPosition.x = std::max(-4.0f, std::min(state.browserPosition.x, 4.0f));
@@ -1641,13 +1490,13 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
                 state.isBrowserGrabbed = false;
             }
 
-            if (prevGrabbed && !state.isScreenGrabbed && screenActive) {
+            if (prevGrabbed && !state.isScreenGrabbed) {
                 FireHaptic(state, rightPath, 0.2f, 15000000 /* 15ms */);
-                NotifyScreenTransformChanged(state, state.screenPosition);
+                NotifyScreenTransformChanged(state, state.screenPosition, state.screenScaleX, state.screenScaleY);
             }
-            if (s_prevDirectAdjustActive && !directAdjustCombo && screenActive) {
+            if (s_prevDirectAdjustActive && !directAdjustCombo) {
                 FireHaptic(state, rightPath, 0.2f, 15000000 /* 15ms */);
-                NotifyScreenTransformChanged(state, state.screenPosition);
+                NotifyScreenTransformChanged(state, state.screenPosition, state.screenScaleX, state.screenScaleY);
             }
             s_prevDirectAdjustActive = directAdjustCombo;
         }
@@ -1660,7 +1509,7 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         float ly = (fabsf(leftStick.currentState.y) < kDeadzone) ? 0.0f : leftStick.currentState.y;
 
         if (lx != 0.0f || ly != 0.0f) {
-            if (vrplayer::ControlsMayShow(state.hasActiveMedia, state.browserActive, state.statsFullActive)) {
+            if (state.hasActiveMedia) {
                 state.controlsIdleTime = 0.0f;
                 state.controlsAlpha = 1.0f;
                 state.controlsExplicitlyDismissed = false;
@@ -1675,11 +1524,22 @@ inline void UpdateInteraction(AppState& state, XrTime predictedDisplayTime, XrVe
         }
 
         state.seekRepeatCooldown = std::max(0.0f, state.seekRepeatCooldown - dt);
-        if (lx != 0.0f && state.seekRepeatCooldown <= 0.0f && state.lastKnownProgressTotal > 0.0f) {
+        if (!suppressLeftSeekUntilNeutral && lx != 0.0f && state.seekRepeatCooldown <= 0.0f && state.lastKnownProgressTotal > 0.0f) {
             const float kSeekJumpSeconds = 10.0f;
             float target = state.lastKnownProgressCurrent + (lx > 0.0f ? kSeekJumpSeconds : -kSeekJumpSeconds);
             target = std::max(0.0f, std::min(target, state.lastKnownProgressTotal));
-            seek_video_playback(target);
+            // Never bypass the shared session: Kotlin chooses server or local seek.
+            if (state.app && state.app->activity && state.app->activity->vm) {
+                JNIEnv* env = nullptr;
+                if (state.app->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env) {
+                    jclass cls = env->GetObjectClass(state.app->activity->clazz);
+                    if (cls) {
+                        jmethodID method = env->GetStaticMethodID(cls, "onNativeSeekRequested", "(Lcom/tucavr/VRActivity;F)V");
+                        if (method) env->CallStaticVoidMethod(cls, method, state.app->activity->clazz, target);
+                        env->DeleteLocalRef(cls);
+                    }
+                }
+            }
             state.seekRepeatCooldown = 0.5f;
         }
     }

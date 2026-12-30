@@ -81,15 +81,6 @@ impl QualityLevel {
         }
     }
 
-    /// Maximum refresh rate ceiling allowed for this quality level (in Hz).
-    pub fn max_refresh_rate(&self) -> f32 {
-        match self {
-            QualityLevel::Ultra => 120.0f32,
-            QualityLevel::High | QualityLevel::Medium => 90.0f32,
-            QualityLevel::Low | QualityLevel::Emergency => 72.0f32,
-        }
-    }
-
     /// Degrada 1 nível em direção ao Emergency.
     pub fn step_down(&self) -> Self {
         match self {
@@ -193,12 +184,6 @@ pub struct QualityController {
     stable_healthy_samples: u32,
     /// Se o modo adaptativo automático está ativo (true por padrão).
     enabled: bool,
-    /// Se a sincronização da taxa de atualização com o fps do vídeo está ativa.
-    match_content_frame_rate: bool,
-    /// Taxa de quadros do vídeo atual (0.0 se desconhecido).
-    content_fps: f32,
-    /// Taxas de atualização suportadas pelo headset/runtime (ex: [72, 90, 120]).
-    supported_refresh_rates: Vec<f32>,
 }
 
 impl Default for QualityController {
@@ -229,40 +214,7 @@ impl QualityController {
             pacing_stress_count: 0,
             stable_healthy_samples: 0,
             enabled: true,
-            match_content_frame_rate: true,
-            content_fps: 0.0f32,
-            supported_refresh_rates: Vec::new(),
         }
-    }
-
-    pub fn set_match_content_frame_rate(&mut self, enabled: bool) {
-        self.match_content_frame_rate = enabled;
-    }
-
-    pub fn set_content_fps(&mut self, fps: f32) {
-        self.content_fps = fps;
-    }
-
-    pub fn set_supported_refresh_rates(&mut self, rates: Vec<f32>) {
-        self.supported_refresh_rates = rates;
-    }
-
-    /// Calculates target refresh rate for the given quality level, matching
-    /// content frame rate cadence when enabled and respecting thermal ceilings.
-    pub fn target_refresh_rate(&self, level: QualityLevel) -> f32 {
-        if !self.match_content_frame_rate
-            || self.content_fps <= 0.0
-            || self.supported_refresh_rates.is_empty()
-        {
-            return level.target_fps();
-        }
-
-        crate::refresh::find_cadence_refresh_rate(
-            self.content_fps,
-            &self.supported_refresh_rates,
-            level.max_refresh_rate(),
-        )
-        .unwrap_or_else(|| level.target_fps())
     }
 
     pub fn current_level(&self) -> QualityLevel {
@@ -294,18 +246,6 @@ impl QualityController {
         self.gpu_stress_count = 0;
         self.pacing_stress_count = 0;
         self.stable_healthy_samples = 0;
-    }
-
-    /// Starts a new video from the default level. A degradation earned by the previous file
-    /// says nothing about the next one, which would otherwise spend ~30 s per level recovering.
-    /// With adaptive mode off the level is the user's choice and stays.
-    pub fn reset_for_new_content(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        self.current_level = QualityLevel::High;
-        self.last_reason = QualityTransitionReason::None;
-        self.reset_counters();
     }
 
     /// Avalia a amostra de performance e atualiza o estado interno do controlador.
@@ -353,15 +293,8 @@ impl QualityController {
             return QualityAction::Degrade(self.current_level, self.last_reason);
         }
 
-        // Video frames are also dropped when the hardware decoder cannot keep up with the
-        // stream's bitrate. With GPU time and compositor pacing both inside their healthy
-        // budgets the renderer is not the cause, and lowering render scale or refresh rate
-        // would only cost image quality, so drops count against rendering only otherwise.
-        let render_has_headroom = sample.frame_time_ms < pacing_healthy_ms
-            && sample.smoothed_gpu_time_ms < gpu_healthy_ms;
-
         // 2. Verificação de Descarte Severo de Frames:
-        if sample.dropped_fps >= Self::DROPPED_FPS_STRESS_THRESHOLD && !render_has_headroom {
+        if sample.dropped_fps >= Self::DROPPED_FPS_STRESS_THRESHOLD {
             self.dropped_fps_stress_count += 1;
             self.stable_healthy_samples = 0;
             if self.dropped_fps_stress_count >= Self::DROPPED_FPS_STRESS_THRESHOLD_SAMPLES
@@ -419,7 +352,10 @@ impl QualityController {
             QualityLevel::High | QualityLevel::Ultra => sample.thermal_level <= 1,
         };
 
-        let is_healthy = is_thermal_permitting_upgrade && render_has_headroom;
+        let is_healthy = is_thermal_permitting_upgrade
+            && sample.dropped_fps < 0.5f32
+            && sample.frame_time_ms < pacing_healthy_ms
+            && sample.smoothed_gpu_time_ms < gpu_healthy_ms;
 
         if is_healthy {
             self.stable_healthy_samples += 1;
@@ -432,7 +368,10 @@ impl QualityController {
                 self.reset_counters();
                 return QualityAction::Upgrade(self.current_level, self.last_reason);
             }
-        } else if !render_has_headroom {
+        } else if sample.smoothed_gpu_time_ms > gpu_healthy_ms
+            || sample.frame_time_ms > pacing_healthy_ms
+            || sample.dropped_fps >= 0.5f32
+        {
             // Condição marginal ou estresse: reinicia o acúmulo de estabilidade para evitar flapping
             self.stable_healthy_samples = 0;
         }
@@ -498,7 +437,7 @@ impl QualityController {
             render_scale: effective_render_scale,
             foveation_level: self.current_level.foveation_level(),
             foveation_vertical_offset: self.current_level.foveation_vertical_offset(),
-            target_fps: self.target_refresh_rate(self.current_level),
+            target_fps: self.current_level.target_fps(),
             sharpness,
             enable_mqsr,
             enable_shader_sgsr,
@@ -607,10 +546,9 @@ mod tests {
         let mut controller = QualityController::new();
         assert_eq!(controller.current_level(), QualityLevel::High);
 
-        // Marginal GPU (above gpu_healthy_ms, below gpu_budget_ms): drops count as render stress.
         let sample_drop = QualitySample {
             thermal_level: 0,
-            smoothed_gpu_time_ms: 8.0,
+            smoothed_gpu_time_ms: 6.0,
             frame_time_ms: 11.0,
             dropped_fps: 4.5,
             target_fps: 90.0,
@@ -647,7 +585,6 @@ mod tests {
             target_fps: 90.0,
         };
         let sample_spike = QualitySample {
-            smoothed_gpu_time_ms: 8.0,
             dropped_fps: 56.0,
             ..sample_healthy
         };
@@ -673,7 +610,7 @@ mod tests {
         let mut controller = QualityController::new();
         let sample_drop = QualitySample {
             thermal_level: 0,
-            smoothed_gpu_time_ms: 8.0,
+            smoothed_gpu_time_ms: 6.0,
             frame_time_ms: 11.0,
             dropped_fps: 5.0,
             target_fps: 90.0,
@@ -864,189 +801,5 @@ mod tests {
             assert_eq!(action, QualityAction::Maintain);
         }
         assert_eq!(controller.current_level(), QualityLevel::Medium);
-    }
-
-    #[test]
-    fn test_thermal_step_down_chooses_rate_from_allowed_cadence_set() {
-        let mut qc = QualityController::new();
-        qc.set_match_content_frame_rate(true);
-        qc.set_content_fps(24.0);
-        qc.set_supported_refresh_rates(vec![72.0, 90.0, 120.0]);
-
-        // At Ultra, target_refresh_rate is 120 Hz (allowed set: {72, 120})
-        qc.set_manual_level(QualityLevel::Ultra);
-        let normal_params = qc.resolve_params(0, UpscalingMode::Off, 0, 1920, 1080);
-        assert_eq!(normal_params.target_fps, 120.0);
-
-        // Thermal stress level 3 (Severe) forces degradation to Low
-        let sample = QualitySample {
-            thermal_level: 3,
-            smoothed_gpu_time_ms: 5.0,
-            frame_time_ms: 8.33,
-            dropped_fps: 0.0,
-            target_fps: 120.0,
-        };
-        let action = qc.evaluate(&sample);
-        assert_eq!(
-            action,
-            QualityAction::Degrade(QualityLevel::Low, QualityTransitionReason::ThermalPressure)
-        );
-        assert_eq!(qc.current_level(), QualityLevel::Low);
-
-        // The resolved target_fps must pick 72 Hz from the allowed set {72, 120},
-        // never an arbitrary rate or unaligned rate like 90 Hz
-        let degraded_params = qc.resolve_params(3, UpscalingMode::Off, 0, 1920, 1080);
-        assert_eq!(degraded_params.target_fps, 72.0);
-
-        // Test with 30 fps content where allowed set is {90, 120}.
-        // At Low quality level, ceiling is 72 Hz; neither 90 nor 120 fits under the ceiling,
-        // so it falls back to QualityLevel::target_fps() (72 Hz) to preserve thermal degradation.
-        qc.set_content_fps(30.0);
-        let degraded_30fps = qc.resolve_params(3, UpscalingMode::Off, 0, 1920, 1080);
-        assert_eq!(degraded_30fps.target_fps, 72.0);
-    }
-
-    #[test]
-    fn test_cleared_content_fps_returns_target_fps() {
-        let mut qc = QualityController::new();
-        qc.set_match_content_frame_rate(true);
-        qc.set_supported_refresh_rates(vec![72.0, 90.0, 120.0]);
-        qc.set_content_fps(24.0);
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Ultra), 120.0);
-
-        // Clearing content_fps (e.g. on stop, reset or failed load)
-        qc.set_content_fps(0.0);
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Ultra), 90.0);
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Low), 72.0);
-    }
-
-    #[test]
-    fn test_cadence_ceiling_fallback_does_not_exceed_quality_level_ceiling() {
-        let mut qc = QualityController::new();
-        qc.set_match_content_frame_rate(true);
-        qc.set_supported_refresh_rates(vec![72.0, 90.0, 120.0]);
-
-        // 60 fps content: allowed cadence set is {120.0}
-        qc.set_content_fps(60.0);
-        // Ultra ceiling is 120 -> 120 qualifies
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Ultra), 120.0);
-        // High/Medium ceiling is 90 -> 120 exceeds ceiling, falls back to target_fps (90)
-        assert_eq!(qc.target_refresh_rate(QualityLevel::High), 90.0);
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Medium), 90.0);
-        // Low/Emergency ceiling is 72 -> 120 exceeds ceiling, falls back to target_fps (72)
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Low), 72.0);
-        assert_eq!(qc.target_refresh_rate(QualityLevel::Emergency), 72.0);
-    }
-
-    // Telemetry of an 8192x4096 HEVC Main 10 file at ~122 Mbps on Quest 3: the hardware decoder
-    // delivered ~47 of 60 fps while the GPU took ~1.9 ms of an 11.1 ms frame. Lowering render
-    // scale or refresh rate cannot help a decoder-bound stream.
-    fn decode_bound_sample() -> QualitySample {
-        QualitySample {
-            thermal_level: 0,
-            smoothed_gpu_time_ms: 1.9,
-            frame_time_ms: 1000.0 / 90.0,
-            dropped_fps: 11.0,
-            target_fps: 90.0,
-        }
-    }
-
-    #[test]
-    fn test_dropped_frames_with_render_headroom_do_not_degrade() {
-        let mut controller = QualityController::new();
-
-        for i in 0..20 {
-            assert_eq!(
-                controller.evaluate(&decode_bound_sample()),
-                QualityAction::Maintain,
-                "sample {i}: decoder-bound drops must not lower render quality"
-            );
-        }
-        assert_eq!(controller.current_level(), QualityLevel::High);
-    }
-
-    #[test]
-    fn test_dropped_frames_with_render_headroom_do_not_block_recovery() {
-        let mut controller = QualityController::new();
-        controller.set_manual_level(QualityLevel::Medium);
-
-        let actions: Vec<_> = (0..QualityController::UPGRADE_STABILITY_REQUIRED_SAMPLES)
-            .map(|_| controller.evaluate(&decode_bound_sample()))
-            .collect();
-
-        assert_eq!(
-            actions.last(),
-            Some(&QualityAction::Upgrade(
-                QualityLevel::High,
-                QualityTransitionReason::StableRecovery
-            ))
-        );
-    }
-
-    #[test]
-    fn test_reset_for_new_content_drops_previous_video_degradation() {
-        let mut controller = QualityController::new();
-        let gpu_overload = QualitySample {
-            thermal_level: 0,
-            smoothed_gpu_time_ms: 10.5,
-            frame_time_ms: 1000.0 / 90.0,
-            dropped_fps: 0.0,
-            target_fps: 90.0,
-        };
-        controller.evaluate(&gpu_overload);
-        controller.evaluate(&gpu_overload);
-        assert_eq!(controller.current_level(), QualityLevel::Medium);
-        // One stress sample pending: without a counter reset, the next one would degrade at once.
-        controller.evaluate(&gpu_overload);
-
-        controller.reset_for_new_content();
-
-        assert_eq!(controller.current_level(), QualityLevel::High);
-        assert_eq!(controller.last_reason(), QualityTransitionReason::None);
-        assert_eq!(controller.evaluate(&gpu_overload), QualityAction::Maintain);
-    }
-
-    #[test]
-    fn test_reset_for_new_content_keeps_level_when_adaptive_mode_is_off() {
-        let mut controller = QualityController::new();
-        controller.set_enabled(false);
-        controller.set_manual_level(QualityLevel::Low);
-
-        controller.reset_for_new_content();
-
-        assert_eq!(controller.current_level(), QualityLevel::Low);
-    }
-
-    // The renderer only chains AUTO_LAYER_FILTER and runs SGSR1 while upscaling is on; with it off, nothing may turn
-    // the shader sharpening on, whatever the thermal state, level or content.
-    #[test]
-    fn test_upscaling_off_disables_sgsr_and_mqsr() {
-        for level in [
-            QualityLevel::Ultra,
-            QualityLevel::High,
-            QualityLevel::Medium,
-            QualityLevel::Low,
-            QualityLevel::Emergency,
-        ] {
-            let mut controller = QualityController::new();
-            controller.set_enabled(false);
-            controller.set_manual_level(level);
-            for thermal in 0..=4 {
-                for (screen_mode, width, height) in
-                    [(0, 1920, 1080), (5, 5760, 2880), (7, 3840, 3840)]
-                {
-                    let params = controller.resolve_params(
-                        thermal,
-                        UpscalingMode::Off,
-                        screen_mode,
-                        width,
-                        height,
-                    );
-                    assert!(!params.enable_shader_sgsr);
-                    assert!(!params.enable_mqsr);
-                    assert!(params.sharpness <= 0.01);
-                }
-            }
-        }
     }
 }

@@ -2,12 +2,10 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
-    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 2
     groups:
       github-actions:
         patterns:
@@ -16,39 +14,25 @@ updates:
       prefix: "ci"
   - package-ecosystem: cargo
     directory: /rust
-    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 3
-    groups:
-      rust-dependencies:
-        patterns:
-          - "*"
     commit-message:
       prefix: "build"
   - package-ecosystem: gradle
     directory: /
-    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 3
-    groups:
-      gradle-dependencies:
-        patterns:
-          - "*"
     commit-message:
       prefix: "build"
   - package-ecosystem: docker
     directory: /docker/build
-    target-branch: develop
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 2
     commit-message:
       prefix: "build"

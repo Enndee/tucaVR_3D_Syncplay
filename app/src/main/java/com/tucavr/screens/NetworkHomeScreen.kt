@@ -25,7 +25,6 @@ import com.tucavr.designsystem.VoidTheme
 import com.tucavr.navigation.Destination
 import com.tucavr.navigation.PlaybackSource
 import com.tucavr.network.MulticastLockManager
-import com.tucavr.network.NetworkError
 import com.tucavr.network.SavedServer
 import com.tucavr.network.SavedServerDao
 import com.tucavr.network.ServerCredentialStore
@@ -36,6 +35,8 @@ import com.tucavr.network.labelRes
 import com.tucavr.network.toFtpServer
 import com.tucavr.network.toSftpServer
 import com.tucavr.network.toSmbServer
+import com.tucavr.sync.SharedServerClient
+import com.tucavr.sync.SharedServerDiscovery
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -113,6 +114,7 @@ class NetworkHomeScreen(
         object Discovery : HomeMode()
 
         object Url : HomeMode()
+        object Shared : HomeMode()
     }
 
     private var mode: HomeMode = HomeMode.List
@@ -185,6 +187,7 @@ class NetworkHomeScreen(
             is HomeMode.EditDlna -> renderEditDlna(m.server)
             is HomeMode.Discovery -> renderDiscovery()
             is HomeMode.Url -> renderUrl()
+            is HomeMode.Shared -> renderSharedServer()
         }
     }
 
@@ -202,6 +205,10 @@ class NetworkHomeScreen(
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
 
+        content.addView(VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = context.getString(R.string.shared_server)
+            setOnClickListener { mode = HomeMode.Shared; renderCurrent() }
+        })
         content.addView(buildActionsRow())
 
         // 1. Seção de Servidores Salvos
@@ -565,8 +572,6 @@ class NetworkHomeScreen(
                                     when (server.protocol) {
                                         ServerProtocol.SMB -> activity.nativeSmbClosePooledSessions(server.host, server.port)
                                         ServerProtocol.SFTP -> activity.nativeSftpClosePooledSessions(server.host, server.port)
-                                        ServerProtocol.FTP -> activity.nativeFtpClosePooledSessions(server.host, server.port)
-                                        ServerProtocol.NFS -> activity.nativeNfsClosePooledSessions(server.host, server.port)
                                         else -> Unit
                                     }
                                     withContext(Dispatchers.Main) { onChanged() }
@@ -921,6 +926,524 @@ class NetworkHomeScreen(
 
     // ---- Modo Reproduzir via URL (não é um "servidor salvo") ----
 
+    @Volatile private var userDisconnectedServer: Boolean = false
+
+    /** Server choice & auto-connect screen (default landing point). */
+    fun openSharedSection() {
+        mode = HomeMode.List
+        renderSharedServer()
+    }
+
+    /** Dedicated Movies browser screen (unlocked after connecting to a server). */
+    fun openSharedMovies() {
+        mode = HomeMode.List
+        renderSharedMovies()
+    }
+
+    /** Legacy route entry kept as safety redirect to instant full-screen Sound Sync Test. */
+    fun openSoundSyncTest() {
+        activity.launchSoundSyncTest()
+    }
+
+    private fun buildSectionCard(): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = VoidTheme.dpToPx(context, 18f)
+            setPadding(pad, pad, pad, pad)
+            background =
+                android.graphics.drawable.GradientDrawable().apply {
+                    setColor(VoidTheme.colorSurfaceAlt)
+                    cornerRadius = VoidTheme.dp(context, 12f)
+                    setStroke(VoidTheme.dpToPx(context, VoidTheme.borderWidthDp), VoidTheme.colorBorder)
+                }
+            layoutParams =
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = VoidTheme.dpToPx(context, 16f)
+                }
+        }
+
+    private fun formatCacheSize(bytes: Long): String {
+        val mb = bytes / (1024.0 * 1024.0)
+        return when {
+            bytes <= 0L -> "0 MB"
+            mb >= 1024.0 -> String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+            mb >= 1.0 -> String.format(java.util.Locale.US, "%.1f MB", mb)
+            else -> "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+        }
+    }
+
+    private fun renderSharedServer() {
+        val root = VoidPanelChrome.newRoot(context)
+        root.addView(
+            VoidPanelChrome.buildHeader(
+                context,
+                title = "3D Syncplayer — Server",
+                onBack = { onBack() },
+            ),
+        )
+        val page = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = VoidTheme.dpToPx(context, 16f)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val statusCard = buildSectionCard()
+        val connectionTitle = VoidText.title(context, "", sizeSp = 22f)
+        val status = VoidText.body(context, "", sizeSp = 15f, secondary = true).apply {
+            setPadding(0, VoidTheme.dpToPx(context, 6f), 0, VoidTheme.dpToPx(context, 14f))
+        }
+        val connectedActions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        statusCard.addView(connectionTitle)
+        statusCard.addView(status)
+        statusCard.addView(connectedActions)
+
+        val scanCard = buildSectionCard()
+        val scanHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = VoidTheme.dpToPx(context, 8f) }
+        }
+        scanHeader.addView(VoidText.title(context, "Available Servers", sizeSp = 19f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val scanStatus = VoidText.body(context, "Scanning network for 3D Syncplayer servers…", sizeSp = 15f, secondary = true).apply {
+            setPadding(0, 0, 0, VoidTheme.dpToPx(context, 10f))
+        }
+        val discovered = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+        val address = VoidTextField(context = context, host = host, hint = context.getString(R.string.shared_address_hint), kind = VoidFieldKind.URI)
+        val code = VoidTextField(context = context, host = host, hint = context.getString(R.string.shared_code_hint), kind = VoidFieldKind.PASSWORD)
+        val httpPrefs = context.getSharedPreferences("shared_server_ui", Context.MODE_PRIVATE)
+        val insecure = android.widget.CheckBox(context).apply {
+            text = context.getString(R.string.shared_allow_http)
+            setTextColor(VoidTheme.colorText)
+            isChecked = httpPrefs.getBoolean("allow_http", true)
+            setOnCheckedChangeListener { _, checked -> httpPrefs.edit().putBoolean("allow_http", checked).apply() }
+        }
+
+        var connectionAttempt = 0
+
+        fun refreshConnectionCard() {
+            val activeOrigin = activity.currentSharedOrigin()
+            val connected = activity.currentSharedClient() != null
+            val borderColor = if (connected) VoidTheme.colorAccent else VoidTheme.colorBorder
+            statusCard.background =
+                android.graphics.drawable.GradientDrawable().apply {
+                    setColor(VoidTheme.colorSurfaceAlt)
+                    cornerRadius = VoidTheme.dp(context, 12f)
+                    setStroke(VoidTheme.dpToPx(context, VoidTheme.borderWidthDp), borderColor)
+                }
+            if (connected) {
+                connectionTitle.text = "● Connected"
+                connectionTitle.setTextColor(VoidTheme.colorAccent)
+                status.text = "Server: ${activeOrigin ?: "Active"} · Default mode: ${if (activity.isSharedPreloadMode()) "Preloaded" else "Streaming"}"
+                connectedActions.visibility = View.VISIBLE
+            } else {
+                connectionTitle.text = "Not connected"
+                connectionTitle.setTextColor(VoidTheme.colorText)
+                if (status.text.isBlank()) {
+                    status.text = "Searching your LAN for a 3D Syncplayer server…"
+                }
+                connectedActions.visibility = View.GONE
+            }
+        }
+
+        fun connect(origin: String, pin: String? = null, isAuto: Boolean = false) {
+            val allowHttp = insecure.isChecked
+            if (origin.startsWith("http://", ignoreCase = true) && !allowHttp) {
+                status.text = context.getString(R.string.shared_http_consent)
+                return
+            }
+            val attempt = ++connectionAttempt
+            userDisconnectedServer = false
+            status.text = if (isAuto) "Auto-connecting to $origin…" else context.getString(R.string.shared_connecting)
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        if (pin == null) SharedServerClient.join(origin, "tucaVR Quest", allowHttp)
+                        else SharedServerClient.pair(origin, pin, "tucaVR Quest", allowHttp)
+                    }
+                }.onSuccess { joined ->
+                    if (attempt != connectionAttempt) return@onSuccess
+                    activity.joinSharedSession(joined)
+                    address.setText(origin)
+                    refreshConnectionCard()
+                }.onFailure { err ->
+                    if (attempt == connectionAttempt) {
+                        status.text = context.getString(R.string.shared_connection_failed, err.message)
+                    }
+                }
+            }
+        }
+
+        connectedActions.addView(VoidButton(context, VoidButtonStyle.PRIMARY).apply {
+            text = "Browse Movies"
+            setOnClickListener { onNavigate(Destination.SharedMovies) }
+        })
+        connectedActions.addView(VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = "Sound Sync Test"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = VoidTheme.dpToPx(context, 12f) }
+            setOnClickListener { activity.launchSoundSyncTest() }
+        })
+        connectedActions.addView(VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = "Disconnect"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = VoidTheme.dpToPx(context, 12f) }
+            setOnClickListener {
+                userDisconnectedServer = true
+                connectionAttempt++
+                activity.disconnectSharedSession()
+                status.text = "Disconnected. Pick a server from the list below."
+                refreshConnectionCard()
+            }
+        })
+
+        val scanButton = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = context.getString(R.string.shared_scan)
+            setOnClickListener {
+                isEnabled = false
+                discovered.removeAllViews()
+                scanStatus.text = context.getString(R.string.shared_scanning)
+                scope.launch {
+                    val result = runCatching { withContext(Dispatchers.IO) { SharedServerDiscovery.scan() } }
+                    isEnabled = true
+                    result.onSuccess { servers ->
+                        if (servers.isEmpty()) {
+                            scanStatus.text = context.getString(R.string.shared_none_found)
+                            if (activity.currentSharedClient() == null && !userDisconnectedServer) {
+                                postDelayed({
+                                    if (isAttachedToWindow && activity.currentSharedClient() == null && !userDisconnectedServer && isEnabled) {
+                                        performClick()
+                                    }
+                                }, 3000L)
+                            }
+                        } else {
+                            val activeOrigin = activity.currentSharedOrigin()
+                            scanStatus.text = "Found ${servers.size} server(s). Select one to connect or switch:"
+                            servers.forEach { server ->
+                                val isCurrent = activeOrigin != null && activeOrigin.equals(server, ignoreCase = true)
+                                discovered.addView(VoidButton(context, if (isCurrent) VoidButtonStyle.PRIMARY else VoidButtonStyle.SECONDARY).apply {
+                                    text = if (isCurrent) "✓ $server (Connected)" else server
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ).apply { bottomMargin = VoidTheme.dpToPx(context, 8f) }
+                                    setOnClickListener {
+                                        address.setText(server)
+                                        connect(server)
+                                    }
+                                })
+                            }
+                            if (activity.currentSharedClient() == null && !userDisconnectedServer) {
+                                val first = servers.first()
+                                address.setText(first)
+                                connect(first, isAuto = true)
+                            }
+                        }
+                    }.onFailure { scanStatus.text = context.getString(R.string.shared_scan_failed, it.message) }
+                }
+            }
+        }
+        scanHeader.addView(scanButton)
+        scanCard.addView(scanHeader)
+        scanCard.addView(scanStatus)
+        scanCard.addView(discovered)
+
+        val manualCard = buildSectionCard()
+        manualCard.addView(VoidText.title(context, "Manual Connection / Pairing Code", sizeSp = 17f).apply {
+            setPadding(0, 0, 0, VoidTheme.dpToPx(context, 8f))
+        })
+        manualCard.addView(address)
+        manualCard.addView(code)
+        manualCard.addView(VoidText.body(context, context.getString(R.string.shared_http_warning), sizeSp = 13f, secondary = true).apply {
+            setPadding(0, VoidTheme.dpToPx(context, 6f), 0, VoidTheme.dpToPx(context, 4f))
+        })
+        manualCard.addView(insecure)
+        val manualRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, VoidTheme.dpToPx(context, 10f), 0, 0)
+        }
+        manualRow.addView(VoidButton(context, VoidButtonStyle.PRIMARY).apply {
+            text = context.getString(R.string.shared_connect_no_code)
+            setOnClickListener { connect(address.getText().trim()) }
+        })
+        manualRow.addView(VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = context.getString(R.string.shared_pair)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = VoidTheme.dpToPx(context, 12f) }
+            setOnClickListener {
+                val origin = address.getText().trim()
+                val pin = code.getText()
+                if (!SharedServerClient.isValidPairingCode(pin)) {
+                    status.text = context.getString(R.string.shared_enter_code)
+                    return@setOnClickListener
+                }
+                code.setText("")
+                connect(origin, pin)
+            }
+        })
+        manualCard.addView(manualRow)
+
+        page.addView(statusCard)
+        page.addView(scanCard)
+        page.addView(manualCard)
+
+        refreshConnectionCard()
+        scanButton.performClick()
+
+        root.addView(wrapInScroll(page), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        host.showScreen(root)
+    }
+
+    private fun renderSharedMovies() {
+        var sharedPreloaded = activity.isSharedPreloadMode()
+        val root = VoidPanelChrome.newRoot(context)
+        root.addView(VoidPanelChrome.buildHeader(context, title = "Movies", onBack = { onNavigate(Destination.SharedServer) }))
+        val page = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = VoidTheme.dpToPx(context, 16f)
+            setPadding(pad, pad, pad, pad)
+        }
+        val active = activity.currentSharedClient()
+        if (active == null) {
+            val emptyCard = buildSectionCard()
+            emptyCard.addView(VoidText.body(context, "Connect to a server first to browse movies.", sizeSp = 17f, secondary = true).apply {
+                setPadding(0, 0, 0, VoidTheme.dpToPx(context, 12f))
+            })
+            emptyCard.addView(VoidButton(context, VoidButtonStyle.PRIMARY).apply {
+                text = "Go to Server"
+                setOnClickListener { onNavigate(Destination.SharedServer) }
+            })
+            page.addView(emptyCard)
+            root.addView(wrapInScroll(page), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            host.showScreen(root)
+            return
+        }
+
+        // Top Playback Mode Card (Streaming is the default!)
+        val modeCard = buildSectionCard()
+        val modeHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = VoidTheme.dpToPx(context, 6f) }
+        }
+        modeHeader.addView(VoidText.title(context, context.getString(R.string.shared_playback_mode), sizeSp = 17f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        modeHeader.addView(VoidText.body(context, "● ${activity.currentSharedOrigin() ?: "Connected"}", sizeSp = 13f, secondary = true))
+        modeCard.addView(modeHeader)
+
+        val modeHint = VoidText.body(context, "", sizeSp = 13f, secondary = true).apply {
+            setPadding(0, 0, 0, VoidTheme.dpToPx(context, 10f))
+        }
+        fun updateModeHint() {
+            modeHint.text = if (sharedPreloaded) {
+                "Preloaded: downloads movie to headset cache (supports Denon 5.1 AVR)"
+            } else {
+                "Streaming (Default): instant playback with no download"
+            }
+        }
+        modeCard.addView(modeHint)
+        modeCard.addView(
+            com.tucavr.designsystem.VoidSegmentedSelector(
+                context = context,
+                options =
+                    listOf(
+                        com.tucavr.designsystem.SegmentOption(false, "Streaming (Default)"),
+                        com.tucavr.designsystem.SegmentOption(true, "Preloaded"),
+                    ),
+                initialSelectedValue = sharedPreloaded,
+                onOptionSelected = { preload ->
+                    sharedPreloaded = preload
+                    activity.setSharedPreloadMode(preload)
+                    updateModeHint()
+                },
+            ),
+        )
+        updateModeHint()
+        page.addView(modeCard)
+
+        // Library Browser Card
+        val libraryCard = buildSectionCard()
+        val status = VoidText.body(context, "", sizeSp = 14f, secondary = true).apply {
+            setPadding(0, 0, 0, VoidTheme.dpToPx(context, 10f))
+        }
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val parents = mutableListOf<String?>()
+        var directory: String? = null
+
+        fun select(entry: SharedServerClient.Entry) {
+            val preloaded = sharedPreloaded
+            status.text = context.getString(R.string.shared_selecting)
+            activity.markUserSelectedMedia(entry.id)
+            scope.launch {
+                val selected = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val state = active.session()
+                        active.selectMedia(entry.id, preloaded, state)
+                    }
+                }
+                selected.onSuccess { result ->
+                    activity.resumeSharedAfterSelection(active)
+                    status.text = com.tucavr.sync.SharedReadinessPolicy.errorMessage(result.barrierError)
+                        ?: if (preloaded) context.getString(R.string.shared_selected_preload)
+                        else if (result.barrier != null) context.getString(R.string.shared_selected_wait)
+                        else context.getString(R.string.shared_selected_join)
+                }.onFailure {
+                    status.text = context.getString(R.string.shared_selection_failed, it.message)
+                }
+            }
+        }
+
+        fun browse(id: String?) {
+            status.text = context.getString(R.string.shared_loading)
+            scope.launch {
+                val result = runCatching { withContext(Dispatchers.IO) { active.library(id) } }
+                result.onSuccess { entries ->
+                    directory = id
+                    list.removeAllViews()
+                    if (id != null) {
+                        list.addView(VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+                            text = "← ${context.getString(R.string.shared_up)}"
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply { bottomMargin = VoidTheme.dpToPx(context, 10f) }
+                            setOnClickListener { if (parents.isNotEmpty()) browse(parents.removeAt(parents.lastIndex)) }
+                        })
+                    }
+                    entries.forEach { entry ->
+                        val row = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+                            text = (if (entry.directory) "📁  " else "▶  ") + entry.name
+                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply { bottomMargin = VoidTheme.dpToPx(context, 8f) }
+                            setOnClickListener {
+                                if (entry.directory) {
+                                    parents.add(directory)
+                                    browse(entry.id)
+                                } else {
+                                    select(entry)
+                                }
+                            }
+                        }
+                        list.addView(row)
+                    }
+                    status.text = context.getString(R.string.shared_entries, entries.size)
+                }.onFailure {
+                    status.text = context.getString(R.string.shared_browse_failed, it.message)
+                }
+            }
+        }
+
+        libraryCard.addView(VoidText.title(context, "Library", sizeSp = 18f).apply {
+            setPadding(0, 0, 0, VoidTheme.dpToPx(context, 4f))
+        })
+        libraryCard.addView(status)
+        libraryCard.addView(list)
+        page.addView(libraryCard)
+        browse(null)
+
+        // Compact Offline Cache Card (1-button Empty Cache!)
+        val cacheCard = buildSectionCard()
+        val cacheHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val cacheInfoCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        cacheInfoCol.addView(VoidText.title(context, "Offline Cache", sizeSp = 17f))
+        val cacheSummary = VoidText.body(context, "", sizeSp = 14f, secondary = true)
+        val preloadStatus = VoidText.body(context, "", sizeSp = 13f, secondary = true)
+        cacheInfoCol.addView(cacheSummary)
+        cacheInfoCol.addView(preloadStatus)
+        cacheHeader.addView(cacheInfoCol)
+
+        val cancelPreloadBtn = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = "Cancel"
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = VoidTheme.dpToPx(context, 10f) }
+            setOnClickListener {
+                activity.cancelSharedPreload()
+                preloadStatus.text = context.getString(R.string.shared_preload_status, activity.sharedPreloadStatus())
+            }
+        }
+        lateinit var emptyCacheBtn: VoidButton
+        fun refreshCacheSummary() {
+            val (count, bytes) = activity.sharedPreloadCacheSummary()
+            cacheSummary.text = if (count == 0) {
+                "Cache is empty"
+            } else {
+                "$count file(s) · ${formatCacheSize(bytes)}"
+            }
+            emptyCacheBtn.isEnabled = count > 0
+        }
+        emptyCacheBtn = VoidButton(context, VoidButtonStyle.SECONDARY).apply {
+            text = "Empty Cache"
+            setOnClickListener {
+                val (deleted, failed) = activity.clearSharedPreloadCache()
+                refreshCacheSummary()
+                cacheSummary.text = when {
+                    failed > 0 -> "Cleared $deleted file(s); $failed in use"
+                    deleted > 0 -> "Cache emptied ($deleted file(s) removed)"
+                    else -> "Cache is already empty"
+                }
+            }
+        }
+        cacheHeader.addView(cancelPreloadBtn)
+        cacheHeader.addView(emptyCacheBtn)
+        cacheCard.addView(cacheHeader)
+        page.addView(cacheCard)
+        refreshCacheSummary()
+
+        val statusRefresh = object : Runnable {
+            override fun run() {
+                if (!preloadStatus.isAttachedToWindow) return
+                val st = activity.sharedPreloadStatus()
+                val activeDownload = st.startsWith("Downloading") || st.startsWith("Checking")
+                preloadStatus.visibility = if (activeDownload) View.VISIBLE else View.GONE
+                preloadStatus.text = context.getString(R.string.shared_preload_status, st)
+                cancelPreloadBtn.visibility = if (activeDownload) View.VISIBLE else View.GONE
+                preloadStatus.postDelayed(this, 1000L)
+            }
+        }
+        preloadStatus.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) { preloadStatus.post(statusRefresh) }
+            override fun onViewDetachedFromWindow(view: View) { preloadStatus.removeCallbacks(statusRefresh) }
+        })
+
+        root.addView(wrapInScroll(page), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        host.showScreen(root)
+    }
+
     private fun renderUrl() {
         val root = VoidPanelChrome.newRoot(context)
         root.addView(
@@ -1063,7 +1586,7 @@ class NetworkHomeScreen(
 
     private fun describeProbe(result: String): String {
         if (result.startsWith("ERROR:")) {
-            return context.getString(R.string.common_warning_format, NetworkError.userMessage(context, result))
+            return context.getString(R.string.common_warning_format, result.removePrefix("ERROR:"))
         }
         val parts = result.split("\t")
         val seekable = parts.getOrNull(1) == "1"

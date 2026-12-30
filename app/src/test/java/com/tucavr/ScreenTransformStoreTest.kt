@@ -1,5 +1,6 @@
 package com.tucavr
 
+import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -81,10 +82,10 @@ class ScreenTransformStoreTest {
         val cinema = store.get(EnvironmentStore.ENV_CINEMA)
         assertFalse("Cinema não foi customizado e deve retornar isCustomized=false", cinema.isCustomized)
         assertEquals(0.0f, cinema.posX, 0.001f)
-        assertEquals(3.05f, cinema.posY, 0.001f)
-        assertEquals(-7.8f, cinema.posZ, 0.001f)
-        assertEquals(8.0f, cinema.scaleX, 0.001f)
-        assertEquals(4.5f, cinema.scaleY, 0.001f)
+        assertEquals(2.5f, cinema.posY, 0.001f)
+        assertEquals(-7.5f, cinema.posZ, 0.001f)
+        assertEquals(6.0f, cinema.scaleX, 0.001f)
+        assertEquals(3.375f, cinema.scaleY, 0.001f)
 
         // 4. Usuário troca de volta para Space -> customização deve estar preservada!
         val preservedSpace = store.get(EnvironmentStore.ENV_SPACE)
@@ -123,26 +124,6 @@ class ScreenTransformStoreTest {
         assertTrue("Cinema deve continuar customizado", cinema.isCustomized)
         assertEquals(0.2f, cinema.posX, 0.001f)
         assertEquals(2.7f, cinema.posY, 0.001f)
-    }
-
-    @Test
-    fun testResetDefaultEnvironmentRestoresBuiltInAndLegacyDefaults() {
-        val prefs = FakeSharedPreferences()
-        val store = ScreenTransformStore(prefs)
-
-        store.save(EnvironmentStore.DEFAULT_ENV, 1.1f, 2.2f, -3.3f, 4.4f, 2.475f)
-        assertTrue(store.get(EnvironmentStore.DEFAULT_ENV).isCustomized)
-
-        store.reset()
-
-        val restored = store.get(EnvironmentStore.DEFAULT_ENV)
-        val expected = ScreenTransformStore.getDefaultTransform(EnvironmentStore.DEFAULT_ENV)
-        assertFalse(restored.isCustomized)
-        assertEquals(expected.posX, restored.posX, 0.001f)
-        assertEquals(expected.posY, restored.posY, 0.001f)
-        assertEquals(expected.posZ, restored.posZ, 0.001f)
-        assertEquals(expected.scaleX, restored.scaleX, 0.001f)
-        assertEquals(expected.scaleY, restored.scaleY, 0.001f)
     }
 
     @Test
@@ -230,5 +211,139 @@ class ScreenTransformStoreTest {
         val candidateRoot = File(userDir, "app/src/main/assets/environments")
         if (candidateRoot.isDirectory) return candidateRoot
         error("Diretório de assets de environments não encontrado a partir de: ${userDir.absolutePath}")
+    }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val data = mutableMapOf<String, Any>()
+
+        override fun getAll(): Map<String, *> = HashMap(data)
+
+        override fun getString(
+            key: String?,
+            defValue: String?,
+        ): String? = data[key]?.toString() ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(
+            key: String?,
+            defValues: MutableSet<String>?,
+        ): MutableSet<String>? = (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(
+            key: String?,
+            defValue: Int,
+        ): Int = (data[key] as? Number)?.toInt() ?: defValue
+
+        override fun getLong(
+            key: String?,
+            defValue: Long,
+        ): Long = (data[key] as? Number)?.toLong() ?: defValue
+
+        override fun getFloat(
+            key: String?,
+            defValue: Float,
+        ): Float = (data[key] as? Number)?.toFloat() ?: defValue
+
+        override fun getBoolean(
+            key: String?,
+            defValue: Boolean,
+        ): Boolean = (data[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = FakeEditor(this)
+
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+        }
+
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+        }
+
+        private class FakeEditor(
+            private val prefs: FakeSharedPreferences,
+        ) : SharedPreferences.Editor {
+            private val pending = mutableMapOf<String, Any?>()
+            private var clearPending = false
+
+            override fun putString(
+                key: String?,
+                value: String?,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = value
+                return this
+            }
+
+            override fun putStringSet(
+                key: String?,
+                values: MutableSet<String>?,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = values?.toSet()
+                return this
+            }
+
+            override fun putInt(
+                key: String?,
+                value: Int,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = value
+                return this
+            }
+
+            override fun putLong(
+                key: String?,
+                value: Long,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = value
+                return this
+            }
+
+            override fun putFloat(
+                key: String?,
+                value: Float,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = value
+                return this
+            }
+
+            override fun putBoolean(
+                key: String?,
+                value: Boolean,
+            ): SharedPreferences.Editor {
+                if (key != null) pending[key] = value
+                return this
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor {
+                if (key != null) pending[key] = REMOVED
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                clearPending = true
+                return this
+            }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearPending) {
+                    prefs.data.clear()
+                }
+                for ((k, v) in pending) {
+                    if (v === REMOVED || v == null) {
+                        prefs.data.remove(k)
+                    } else {
+                        prefs.data[k] = v
+                    }
+                }
+            }
+
+            companion object {
+                private val REMOVED = Any()
+            }
+        }
     }
 }

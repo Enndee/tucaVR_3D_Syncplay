@@ -1,0 +1,2 @@
+# Linux build containers execute these scripts from Windows checkouts.
+*.sh text eol=lf

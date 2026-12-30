@@ -9,16 +9,24 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import com.tucavr.designsystem.AudioTrackModal
 import com.tucavr.designsystem.CompactDebugStatsView
 import com.tucavr.designsystem.ConfirmDeleteModal
 import com.tucavr.designsystem.DebugStatsModal
 import com.tucavr.designsystem.PassthroughSettingsModal
 import com.tucavr.designsystem.ResumePromptModal
+import com.tucavr.designsystem.ScreenFormatModal
+import com.tucavr.designsystem.SubtitleSelectionModal
+import com.tucavr.designsystem.SubtitleTrackItem
+import com.tucavr.filebrowser.MediaMetadataReader
 import com.tucavr.history.PlaybackHistory
+import com.tucavr.history.historyKey
+import com.tucavr.screens.ScreenFormatCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Apresentação dedicada para o 3º Quad 3D no OpenXR (painel modal frontal flutuante).
@@ -30,9 +38,8 @@ import kotlinx.coroutines.cancel
 class VRModalPresentation(
     private val activity: VRActivity,
     display: Display,
-) : Presentation(activity, display) {
-    private val uiContext: Context = activity.languageStore.createPresentationUiContext(super.getContext())
-
+    context: Context = activity,
+) : Presentation(context, display) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var rootContainer: FrameLayout
     private var currentModalView: View? = null
@@ -44,7 +51,7 @@ class VRModalPresentation(
         super.onCreate(savedInstanceState)
 
         rootContainer =
-            FrameLayout(uiContext).apply {
+            FrameLayout(context).apply {
                 layoutParams =
                     ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -60,24 +67,9 @@ class VRModalPresentation(
     }
 
     /**
-     * Returns true when a modal view is currently mounted inside [rootContainer].
-     * Unlike [isShowing], this reflects actual modal visibility because the Presentation
-     * stays shown for the lifetime of its VirtualDisplay.
-     */
-    fun hasActiveModal(): Boolean {
-        return currentModalView != null || (::rootContainer.isInitialized && rootContainer.childCount > 0)
-    }
-
-    /**
      * Exibe uma view modal genérica no container frontal.
      */
     fun showModal(view: View) {
-        if (view !== currentDebugStatsModal) {
-            currentDebugStatsModal = null
-        }
-        if (view !== currentCompactStatsView) {
-            currentCompactStatsView = null
-        }
         rootContainer.removeAllViews()
         rootContainer.addView(
             view,
@@ -98,14 +90,12 @@ class VRModalPresentation(
      * Fecha o modal ativo e limpa a superfície.
      */
     fun dismissModal() {
-        if (!hasActiveModal()) return
-        if (::rootContainer.isInitialized) {
-            rootContainer.removeAllViews()
-            rootContainer.setBackgroundColor(Color.TRANSPARENT)
-        }
+        if (currentModalView == null) return
+        rootContainer.removeAllViews()
         currentModalView = null
         currentDebugStatsModal = null
         currentCompactStatsView = null
+        rootContainer.setBackgroundColor(Color.TRANSPARENT)
         activity.nativeHideModalPanel()
     }
 
@@ -115,7 +105,7 @@ class VRModalPresentation(
     fun showCompactDebugStats() {
         val view =
             CompactDebugStatsView(
-                context = uiContext,
+                context = context,
                 onDismiss = {
                     dismissModal()
                     activity.onCompactStatsDismissed()
@@ -142,7 +132,7 @@ class VRModalPresentation(
     fun showDebugStatsModal() {
         val modal =
             DebugStatsModal(
-                context = uiContext,
+                context = context,
                 onDismiss = { dismissModal() },
             )
         currentDebugStatsModal = modal
@@ -188,6 +178,134 @@ class VRModalPresentation(
     }
 
     /**
+     * Prepara e exibe o modal de formato de tela ([ScreenFormatModal]).
+     */
+    fun showScreenFormatModal() {
+        val currentSource = activity.currentPlaybackSource
+        val currentMode = activity.nativeGet3DMode()
+
+        scope.launch {
+            val meta =
+                currentSource?.let { src ->
+                    MediaMetadataReader.read(activity, src)
+                }
+            val detectedMode = meta?.format3dIndex
+            val confidence = meta?.detectionConfidence ?: 3
+
+            val modal =
+                ScreenFormatModal(
+                    context = context,
+                    currentMode = currentMode,
+                    initialSwapEyes = activity.nativeGetSwapEyes() != 0,
+                    onSwapEyesToggled = { activity.nativeToggleSwapEyes() != 0 },
+                    detectedMode = detectedMode,
+                    detectionConfidence = confidence,
+                    onModeSelected = { mode ->
+                        activity.nativeSetScreenMode(mode)
+                        currentSource?.let { src ->
+                            activity.format3dStore.set(src.historyKey(), mode)
+                        }
+                    },
+                    onUseAutoDetection = {
+                        activity.nativeSetScreenModeOverride(-1)
+                        currentSource?.let { src ->
+                            activity.format3dStore.clear(src.historyKey())
+                        }
+                        if (detectedMode != null && ScreenFormatCatalog.isValid(detectedMode)) {
+                            activity.nativeSetScreenMode(detectedMode)
+                        }
+                    },
+                    onDismiss = {
+                        dismissModal()
+                    },
+                )
+            showModal(modal)
+        }
+    }
+
+    /**
+     * Prepara e exibe o modal de seleção e sincronização de legendas ([SubtitleSelectionModal]).
+     */
+    fun showSubtitlesModal() {
+        val trackCount = activity.nativeGetSubtitleTrackCount()
+        val currentTrack = activity.nativeGetSubtitleTrack()
+        val currentOffsetMs = activity.nativeGetSubtitleOffsetMs()
+
+        val items = mutableListOf<SubtitleTrackItem>()
+        val wire = activity.nativeGetSubtitleTrackInfoWire()
+        if (!wire.isNullOrBlank()) {
+            wire.lines().forEachIndexed { index, line ->
+                val parts = line.split('\t')
+                if (parts.size >= 3) {
+                    val lang = parts[0]
+                    val title = parts[1]
+                    val isExternal = parts[2] == "1"
+                    items.add(SubtitleTrackItem(index, lang, title, isExternal))
+                }
+            }
+        }
+
+        if (items.isEmpty() && trackCount > 0) {
+            val meta = activity.currentMediaMetadata
+            val subTracks = meta?.subtitleTracks ?: emptyList()
+            for (i in 0 until trackCount) {
+                val track = subTracks.getOrNull(i)
+                items.add(
+                    SubtitleTrackItem(
+                        index = i,
+                        language = track?.language ?: "",
+                        title = track?.title ?: "",
+                        isExternal = false,
+                        codec = track?.codec ?: "",
+                    ),
+                )
+            }
+        }
+
+        val modal =
+            SubtitleSelectionModal(
+                context = context,
+                trackCount = trackCount,
+                currentTrack = currentTrack,
+                currentOffsetMs = currentOffsetMs,
+                onTrackSelected = { trackIndex ->
+                    activity.nativeSetSubtitleTrack(trackIndex)
+                },
+                onOffsetChanged = { offsetMs ->
+                    activity.nativeSetSubtitleOffsetMs(offsetMs)
+                },
+                onDismiss = { dismissModal() },
+                trackItems = items,
+            )
+        showModal(modal)
+    }
+
+    /**
+     * Prepara e exibe o modal de seleção de faixas de áudio ([AudioTrackModal]).
+     */
+    fun showAudioTracksModal() {
+        val currentSource = activity.currentPlaybackSource
+        scope.launch {
+            val meta =
+                activity.currentMediaMetadata ?: currentSource?.let { src ->
+                    MediaMetadataReader.read(activity, src)
+                }
+            val tracks = meta?.tracks ?: emptyList()
+            val modal =
+                AudioTrackModal(
+                    context = context,
+                    tracks = tracks,
+                    activeOrdinal = activity.currentAudioTrackOrdinal,
+                    onTrackSelected = { ordinal ->
+                        activity.switchAudioTrack(ordinal)
+                    },
+                    onDismiss = { dismissModal() },
+                )
+            showModal(modal)
+        }
+    }
+
+    /**
      * Prepara e exibe o modal de prompt de retomada ([ResumePromptModal]).
      */
     fun showResumePromptModal(
@@ -197,7 +315,7 @@ class VRModalPresentation(
     ) {
         val modal =
             ResumePromptModal(
-                context = uiContext,
+                context = context,
                 entry = entry,
                 onResume = {
                     dismissModal()
@@ -218,14 +336,13 @@ class VRModalPresentation(
     fun showConfirmDeleteModal(
         title: String,
         message: String,
-        confirmText: String = uiContext.getString(R.string.network_delete_server_confirm),
-        cancelText: String = uiContext.getString(R.string.network_delete_server_cancel),
-        onCancel: () -> Unit = {},
+        confirmText: String = context.getString(R.string.network_delete_server_confirm),
+        cancelText: String = context.getString(R.string.network_delete_server_cancel),
         onConfirm: () -> Unit,
     ) {
         val modal =
             ConfirmDeleteModal(
-                context = uiContext,
+                context = context,
                 title = title,
                 message = message,
                 confirmText = confirmText,
@@ -234,10 +351,7 @@ class VRModalPresentation(
                     dismissModal()
                     onConfirm()
                 },
-                onDismiss = {
-                    dismissModal()
-                    onCancel()
-                },
+                onDismiss = { dismissModal() },
             )
         showModal(modal)
     }
@@ -246,23 +360,23 @@ class VRModalPresentation(
      * Prepara e exibe o modal de configurações e estilo do Passthrough ([PassthroughSettingsModal]).
      */
     fun showPassthroughSettingsModal() {
-        val isEnabled = FeatureFlags.isEnabled(uiContext, FeatureFlags.Flag.PASSTHROUGH)
-        val opacity = FeatureFlags.getPassthroughOpacity(uiContext)
-        val isEdgeEnabled = FeatureFlags.getPassthroughEdgeRendering(uiContext)
-        val isChromaEnabled = FeatureFlags.isEnabled(uiContext, FeatureFlags.Flag.CHROMA_KEY)
-        val chromaColor = FeatureFlags.getChromaKeyColor(uiContext)
-        val chromaSimilarity = FeatureFlags.getChromaKeySimilarity(uiContext)
-        val chromaSmoothness = FeatureFlags.getChromaKeySmoothness(uiContext)
+        val isEnabled = FeatureFlags.isEnabled(context, FeatureFlags.Flag.PASSTHROUGH)
+        val opacity = FeatureFlags.getPassthroughOpacity(context)
+        val isEdgeEnabled = FeatureFlags.getPassthroughEdgeRendering(context)
+        val isChromaEnabled = FeatureFlags.isEnabled(context, FeatureFlags.Flag.CHROMA_KEY)
+        val chromaColor = FeatureFlags.getChromaKeyColor(context)
+        val chromaSimilarity = FeatureFlags.getChromaKeySimilarity(context)
+        val chromaSmoothness = FeatureFlags.getChromaKeySmoothness(context)
 
         val currentMaskMode = activity.nativeGetChromaKeyMode()
         val isDetectedAlpha = activity.isCurrentVideoPackedAlpha()
-        val packedAlphaOpacity = FeatureFlags.getPackedAlphaOpacityMultiplier(uiContext)
-        val packedAlphaCutoff = FeatureFlags.getPackedAlphaCutoff(uiContext)
-        val packedAlphaChoke = FeatureFlags.getPackedAlphaChoke(uiContext)
+        val packedAlphaOpacity = FeatureFlags.getPackedAlphaOpacityMultiplier(context)
+        val packedAlphaCutoff = FeatureFlags.getPackedAlphaCutoff(context)
+        val packedAlphaChoke = FeatureFlags.getPackedAlphaChoke(context)
 
         val modal =
             PassthroughSettingsModal(
-                context = uiContext,
+                context = context,
                 isPassthroughEnabled = isEnabled,
                 currentOpacity = opacity,
                 isEdgeRenderingEnabled = isEdgeEnabled,
@@ -279,68 +393,68 @@ class VRModalPresentation(
                     activity.setPassthroughEnabled(enabled)
                 },
                 onOpacityChanged = { newOpacity ->
-                    FeatureFlags.setPassthroughOpacity(uiContext, newOpacity)
-                    activity.nativeSetPassthroughStyle(newOpacity, FeatureFlags.getPassthroughEdgeRendering(uiContext))
+                    FeatureFlags.setPassthroughOpacity(context, newOpacity)
+                    activity.nativeSetPassthroughStyle(newOpacity, FeatureFlags.getPassthroughEdgeRendering(context))
                 },
                 onEdgeRenderingChanged = { edgeEnabled ->
-                    FeatureFlags.setPassthroughEdgeRendering(uiContext, edgeEnabled)
-                    activity.nativeSetPassthroughStyle(FeatureFlags.getPassthroughOpacity(uiContext), edgeEnabled)
+                    FeatureFlags.setPassthroughEdgeRendering(context, edgeEnabled)
+                    activity.nativeSetPassthroughStyle(FeatureFlags.getPassthroughOpacity(context), edgeEnabled)
                 },
                 onMaskModeChanged = { mode ->
-                    FeatureFlags.setPassthroughMaskMode(uiContext, mode)
+                    FeatureFlags.setPassthroughMaskMode(context, mode)
                     activity.nativeSetChromaKeyMode(mode)
                     if (mode == 2) {
-                        val opacityMult = FeatureFlags.getPackedAlphaOpacityMultiplier(uiContext)
-                        val cutoff = FeatureFlags.getPackedAlphaCutoff(uiContext)
-                        val choke = FeatureFlags.getPackedAlphaChoke(uiContext)
+                        val opacityMult = FeatureFlags.getPackedAlphaOpacityMultiplier(context)
+                        val cutoff = FeatureFlags.getPackedAlphaCutoff(context)
+                        val choke = FeatureFlags.getPackedAlphaChoke(context)
                         activity.nativeSetChromaKeySimilarity(opacityMult)
                         activity.nativeSetChromaKeySmoothness(cutoff)
                         activity.nativeSetChromaKeyColor(choke)
                     } else if (mode == 1) {
-                        val sim = FeatureFlags.getChromaKeySimilarity(uiContext)
-                        val smooth = FeatureFlags.getChromaKeySmoothness(uiContext)
-                        val color = FeatureFlags.getChromaKeyColor(uiContext)
+                        val sim = FeatureFlags.getChromaKeySimilarity(context)
+                        val smooth = FeatureFlags.getChromaKeySmoothness(context)
+                        val color = FeatureFlags.getChromaKeyColor(context)
                         activity.nativeSetChromaKeySimilarity(sim)
                         activity.nativeSetChromaKeySmoothness(smooth)
                         activity.nativeSetChromaKeyColor(color)
                     }
                 },
                 onToggleChromaKey = { enabled ->
-                    FeatureFlags.setEnabled(uiContext, FeatureFlags.Flag.CHROMA_KEY, enabled)
+                    FeatureFlags.setEnabled(context, FeatureFlags.Flag.CHROMA_KEY, enabled)
                     activity.nativeSetChromaKeyEnabled(enabled)
                 },
                 onChromaColorChanged = { color ->
-                    FeatureFlags.setChromaKeyColor(uiContext, color)
+                    FeatureFlags.setChromaKeyColor(context, color)
                     if (activity.nativeGetChromaKeyMode() == 1) {
                         activity.nativeSetChromaKeyColor(color)
                     }
                 },
                 onChromaSimilarityChanged = { sim ->
-                    FeatureFlags.setChromaKeySimilarity(uiContext, sim)
+                    FeatureFlags.setChromaKeySimilarity(context, sim)
                     if (activity.nativeGetChromaKeyMode() == 1) {
                         activity.nativeSetChromaKeySimilarity(sim)
                     }
                 },
                 onChromaSmoothnessChanged = { smooth ->
-                    FeatureFlags.setChromaKeySmoothness(uiContext, smooth)
+                    FeatureFlags.setChromaKeySmoothness(context, smooth)
                     if (activity.nativeGetChromaKeyMode() == 1) {
                         activity.nativeSetChromaKeySmoothness(smooth)
                     }
                 },
                 onPackedAlphaOpacityChanged = { mult ->
-                    FeatureFlags.setPackedAlphaOpacityMultiplier(uiContext, mult)
+                    FeatureFlags.setPackedAlphaOpacityMultiplier(context, mult)
                     if (activity.nativeGetChromaKeyMode() == 2) {
                         activity.nativeSetChromaKeySimilarity(mult)
                     }
                 },
                 onPackedAlphaCutoffChanged = { cutoff ->
-                    FeatureFlags.setPackedAlphaCutoff(uiContext, cutoff)
+                    FeatureFlags.setPackedAlphaCutoff(context, cutoff)
                     if (activity.nativeGetChromaKeyMode() == 2) {
                         activity.nativeSetChromaKeySmoothness(cutoff)
                     }
                 },
                 onPackedAlphaChokeChanged = { choke ->
-                    FeatureFlags.setPackedAlphaChoke(uiContext, choke)
+                    FeatureFlags.setPackedAlphaChoke(context, choke)
                     if (activity.nativeGetChromaKeyMode() == 2) {
                         activity.nativeSetChromaKeyColor(choke)
                     }
@@ -365,7 +479,7 @@ class VRModalPresentation(
     ) {
         val modal =
             com.tucavr.designsystem.PlaylistModal(
-                context = uiContext,
+                context = context,
                 queueManager = queueManager,
                 onPlayIndex = onPlayIndex,
                 onDismiss = { dismissModal() },
@@ -380,16 +494,13 @@ class VRModalPresentation(
         val activeEnv = activity.environmentStore.getActiveEnvironment()
         val modal =
             com.tucavr.designsystem.EnvironmentSelectorModal(
-                context = uiContext,
+                context = context,
                 activeEnvironmentId = activeEnv,
                 onEnvironmentSelected = { envId ->
                     activity.setVirtualEnvironment(envId)
                 },
                 onResetAnchor = {
                     activity.resetScreenPosition()
-                },
-                onImportEnvironment = {
-                    VRActivity.openEnvironmentFilePicker(activity)
                 },
                 onDismiss = { dismissModal() },
             )

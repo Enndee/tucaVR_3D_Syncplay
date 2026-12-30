@@ -24,7 +24,6 @@ import com.tucavr.filebrowser.MediaEntry
 import com.tucavr.filebrowser.MediaType
 import com.tucavr.filebrowser.NetworkThumbnailGenerator
 import com.tucavr.filebrowser.ThumbnailGenerator
-import com.tucavr.history.HistoryAvailability
 import com.tucavr.history.HistorySourceResolver
 import com.tucavr.history.HistorySourceType
 import com.tucavr.history.PlaybackHistory
@@ -146,9 +145,8 @@ class HomeScreen(
                 withContext(Dispatchers.IO) {
                     activity.historyTracker.listRecent()
                 }
-            val available = HistoryAvailability.filterAvailable(activity, allRecent)
-            val resumable = available.filter { it.isResumable() }.take(10)
-            val items = if (resumable.isNotEmpty()) resumable else available.take(10)
+            val resumable = allRecent.filter { it.isResumable() }.take(10)
+            val items = if (resumable.isNotEmpty()) resumable else allRecent.take(10)
 
             if (items.isEmpty()) {
                 emptyText.visibility = View.VISIBLE
@@ -660,21 +658,21 @@ class HomeScreen(
             HistorySourceType.SMB -> {
                 val server =
                     resolveServer(entry.serverInfo) { id ->
-                        com.tucavr.network.SmbCredentialStore.getInstance(activity).list().find { it.id == id }
+                        com.tucavr.network.SmbCredentialStore(activity).list().find { it.id == id }
                     } ?: return
                 activity.playSmb(server, entry.mediaPath, sizeBytes = sizeBytes, resumeAtMs = entry.positionMs)
             }
             HistorySourceType.FTP -> {
                 val server =
                     resolveServer(entry.serverInfo) { id ->
-                        com.tucavr.network.FtpCredentialStore.getInstance(activity).list().find { it.id == id }
+                        com.tucavr.network.FtpCredentialStore(activity).list().find { it.id == id }
                     } ?: return
                 activity.playFtp(server, entry.mediaPath, sizeBytes = sizeBytes, resumeAtMs = entry.positionMs)
             }
             HistorySourceType.SFTP -> {
                 val server =
                     resolveServer(entry.serverInfo) { id ->
-                        com.tucavr.network.SftpCredentialStore.getInstance(activity).list().find { it.id == id }
+                        com.tucavr.network.SftpCredentialStore(activity).list().find { it.id == id }
                     } ?: return
                 activity.playSftp(server, entry.mediaPath, sizeBytes = sizeBytes, resumeAtMs = entry.positionMs)
             }
@@ -717,7 +715,7 @@ class HomeScreen(
     private fun navigateToSavedServer(server: SavedServer) {
         when (server.protocol) {
             ServerProtocol.SMB -> {
-                val smbServer = com.tucavr.network.SmbCredentialStore.getInstance(activity).list().find { it.id == server.id }
+                val smbServer = com.tucavr.network.SmbCredentialStore(activity).list().find { it.id == server.id }
                 if (smbServer != null) {
                     onNavigate(Destination.NetworkFiles(smbServer, ""))
                 } else {
@@ -727,7 +725,7 @@ class HomeScreen(
             ServerProtocol.NFS -> onNavigate(Destination.NetworkNfsFiles(server, server.path))
             ServerProtocol.DLNA -> onNavigate(Destination.NetworkDlnaFiles(server, "0", server.name))
             ServerProtocol.FTP -> {
-                val ftpServer = com.tucavr.network.FtpCredentialStore.getInstance(activity).list().find { it.id == server.id }
+                val ftpServer = com.tucavr.network.FtpCredentialStore(activity).list().find { it.id == server.id }
                 if (ftpServer != null) {
                     onNavigate(Destination.NetworkFtpFiles(ftpServer, ""))
                 } else {
@@ -735,7 +733,7 @@ class HomeScreen(
                 }
             }
             ServerProtocol.SFTP -> {
-                val sftpServer = com.tucavr.network.SftpCredentialStore.getInstance(activity).list().find { it.id == server.id }
+                val sftpServer = com.tucavr.network.SftpCredentialStore(activity).list().find { it.id == server.id }
                 if (sftpServer != null) {
                     onNavigate(Destination.NetworkSftpFiles(sftpServer, ""))
                 } else {

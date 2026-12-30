@@ -13,7 +13,6 @@ import kotlinx.coroutines.withContext
 sealed interface NetworkDirectoryState {
     data object Loading : NetworkDirectoryState
 
-    /** [message] is the native `ERROR:<CODE>:<detail>` result; show it through [com.tucavr.network.NetworkError]. */
     data class Error(val message: String) : NetworkDirectoryState
 
     data object Empty : NetworkDirectoryState
@@ -63,7 +62,7 @@ internal fun canReuseBrowser(
  * Shared directory loader for network file browsers (SMB, FTP, SFTP, NFS, WebDAV).
  *
  * Responsibilities:
- * - Decodes TSV wire format: `name\tisDir\tsize[\tmtime]` per line (or `ERROR:<CODE>:<detail>`).
+ * - Decodes TSV wire format: `name\tisDir\tsize[\tmtime]` per line (or `ERROR:<message>`).
  * - Manages sequential request tokens, discarding stale responses when the user navigates away.
  * - Emits clean sealed UI states: [NetworkDirectoryState.Loading], [NetworkDirectoryState.Error],
  *   [NetworkDirectoryState.Empty], and [NetworkDirectoryState.Success].
@@ -89,14 +88,14 @@ class NetworkDirectoryLoader(
 
     /**
      * Parses a tab-separated listing string:
-     * Format: `name\tisDir\tsize[\tmtime]` per line (or `ERROR:<CODE>:<detail>`).
+     * Format: `name\tisDir\tsize[\tmtime]` per line (or `ERROR:<message>`).
      */
     fun parseTsv(
         raw: String,
         basePath: String,
     ): Result<List<MediaEntry>> {
         if (raw.startsWith("ERROR:")) {
-            return Result.failure(IllegalStateException(raw.trim()))
+            return Result.failure(IllegalStateException(raw.removePrefix("ERROR:").trim()))
         }
         val lines = raw.split("\n").filter { it.isNotBlank() }
         val entries =
@@ -108,12 +107,11 @@ class NetworkDirectoryLoader(
                 val mtimeSec = parts.getOrNull(3)?.toLongOrNull() ?: 0L
                 val childPath = if (basePath.isEmpty()) name else "$basePath/$name"
 
-                val ext = if ('.' in name) name.substringAfterLast('.') else ""
                 val type =
                     if (isDir) {
                         MediaType.DIRECTORY
                     } else {
-                        mediaTypeForExtension(ext) ?: return@mapNotNull null
+                        mediaTypeForExtension(name.substringAfterLast('.', "")) ?: MediaType.VIDEO
                     }
                 val f3d =
                     if (type == MediaType.VIDEO) {
@@ -181,7 +179,6 @@ class NetworkDirectoryLoader(
         proberConfig: FolderProberConfig? = null,
         forceRefresh: Boolean = false,
         historyFor: (suspend (MediaEntry) -> PlaybackHistory?)? = null,
-        historyBatchFor: (suspend (List<MediaEntry>) -> Map<String, PlaybackHistory>)? = null,
         onStateChange: (NetworkDirectoryState) -> Unit,
     ) {
         val requestId = ++currentRequestId
@@ -234,19 +231,7 @@ class NetworkDirectoryLoader(
                     return@launch
                 }
 
-                if (historyBatchFor != null) {
-                    val videos = entries.filter { it.type == MediaType.VIDEO }
-                    val historyByPath =
-                        if (videos.isEmpty()) {
-                            emptyMap()
-                        } else {
-                            withContext(ioDispatcher) { historyBatchFor(videos) }
-                        }
-                    if (requestId != currentRequestId) return@launch
-                    if (historyByPath.isNotEmpty()) {
-                        entries = entries.map { if (it.type == MediaType.VIDEO) it.withHistory(historyByPath[it.path]) else it }
-                    }
-                } else if (historyFor != null) {
+                if (historyFor != null) {
                     entries =
                         withContext(ioDispatcher) {
                             entries.map { it.withHistory(if (it.type == MediaType.VIDEO) historyFor(it) else null) }

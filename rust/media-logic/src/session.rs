@@ -36,82 +36,8 @@
 //! recommended, low-risk follow-up on a machine that can actually build
 //! `core` (`cargo ndk ... build -p core`).
 
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-
-/// Atomic cancellation handle distinguishing session stops from seek interruptions.
-///
-/// A stop signal is latching and permanent: once `trigger_stop()` is called,
-/// `is_stopped()` and `is_interrupted()` will return `true` for the remainder
-/// of the session, and no seek-clearing operation can erase it (#173).
-#[derive(Clone, Debug, Default)]
-pub struct InterruptHandle {
-    stop: Arc<AtomicBool>,
-    seek: Arc<AtomicBool>,
-}
-
-impl InterruptHandle {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns `true` if either a stop or a seek interrupt is active.
-    #[inline]
-    pub fn is_interrupted(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || self.seek.load(Ordering::Relaxed)
-    }
-
-    /// Returns `true` if the session has been permanently stopped.
-    #[inline]
-    pub fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    /// Returns `true` if a seek interrupt is active.
-    #[inline]
-    pub fn is_seek_interrupted(&self) -> bool {
-        self.seek.load(Ordering::Relaxed)
-    }
-
-    /// Latching stop trigger: once set, cannot be unset.
-    pub fn trigger_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-
-    /// Transient seek trigger: cancels blocking I/O to handle a user seek.
-    pub fn trigger_seek(&self) {
-        self.seek.store(true, Ordering::Relaxed);
-    }
-
-    /// Clears only the transient seek interrupt; never clears a stop signal.
-    pub fn clear_seek(&self) {
-        self.seek.store(false, Ordering::Relaxed);
-    }
-}
-
-/// Decision outcome for the demux loop when a read packet returns `Cancelled`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum CancelAction {
-    /// The session is stopping; exit the demux thread.
-    ExitThread,
-    /// The cancellation was due to seek or transient interruption; clear seek and continue loop.
-    Continue,
-}
-
-/// Resolves whether a cancelled read should exit the demux thread or continue.
-///
-/// If `is_stopped` or `!is_running`, the thread exits. Otherwise, the seek interrupt
-/// is cleared and the loop continues to process pending commands.
-pub fn resolve_cancel_action(is_stopped: bool, is_running: bool) -> CancelAction {
-    if is_stopped || !is_running {
-        CancelAction::ExitThread
-    } else {
-        CancelAction::Continue
-    }
-}
 
 /// Independent play/run flags for a single "generation" of playback
 /// threads. Two `Generation`s never share the underlying `Arc<Mutex<bool>>`
@@ -120,15 +46,18 @@ pub fn resolve_cancel_action(is_stopped: bool, is_running: bool) -> CancelAction
 pub struct Generation {
     is_playing: Arc<Mutex<bool>>,
     is_running: Arc<Mutex<bool>>,
-    interrupt: InterruptHandle,
 }
 
 impl Generation {
     pub fn new() -> Self {
+        Self::with_initial_playing(true)
+    }
+
+    /// Establish the state before any worker can observe this generation.
+    pub fn with_initial_playing(playing: bool) -> Self {
         Self {
-            is_playing: Arc::new(Mutex::new(true)),
+            is_playing: Arc::new(Mutex::new(playing)),
             is_running: Arc::new(Mutex::new(true)),
-            interrupt: InterruptHandle::new(),
         }
     }
 
@@ -143,10 +72,6 @@ impl Generation {
         self.is_playing.clone()
     }
 
-    pub fn interrupt_handle(&self) -> InterruptHandle {
-        self.interrupt.clone()
-    }
-
     pub fn is_running(&self) -> bool {
         *self.is_running.lock().unwrap()
     }
@@ -155,24 +80,8 @@ impl Generation {
         *self.is_playing.lock().unwrap()
     }
 
-    pub fn is_interrupted(&self) -> bool {
-        self.interrupt.is_interrupted()
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.interrupt.is_stopped()
-    }
-
     pub fn set_playing(&self, playing: bool) {
         *self.is_playing.lock().unwrap() = playing;
-    }
-
-    pub fn trigger_seek(&self) {
-        self.interrupt.trigger_seek();
-    }
-
-    pub fn clear_seek(&self) {
-        self.interrupt.clear_seek();
     }
 
     /// Signals every worker sharing this generation's flags to stop (and
@@ -181,7 +90,6 @@ impl Generation {
     /// `sleep(150ms)`-and-hope shutdown: callers only get control back once
     /// every worker thread has actually exited.
     pub fn stop_and_join<T>(self, handles: Vec<JoinHandle<T>>) {
-        self.interrupt.trigger_stop();
         *self.is_running.lock().unwrap() = false;
         *self.is_playing.lock().unwrap() = true;
 
@@ -197,9 +105,21 @@ impl Default for Generation {
     }
 }
 
-/// Helper for non-blocking periodic sampling in the render loop (90Hz OpenXR).
-/// If the protected resource is under contention (e.g. background load/seek),
-/// returns `fallback` immediately without blocking the invoking thread.
+/// Keep a demux result only when no playback epoch transition overlapped its
+/// blocking read. A seek/load racing the read must not relabel its result as
+/// new media.
+pub fn read_packet_for_epoch<T>(
+    epoch_before_read: u64,
+    read: impl FnOnce() -> T,
+    epoch_after_read: impl FnOnce() -> u64,
+) -> Option<T> {
+    let result = read();
+    (epoch_before_read == epoch_after_read()).then_some(result)
+}
+
+/// Helper para amostragem periódica não-bloqueante no render loop (90Hz OpenXR).
+/// Se o recurso protegido estiver sob contenção (ex.: carregamento/conexão em background),
+/// devolve `fallback` imediatamente sem bloquear a thread que o invoca.
 pub fn try_sample_or<T, R, F>(lock: &Mutex<T>, fallback: R, f: F) -> R
 where
     F: FnOnce(&T) -> R,
@@ -210,160 +130,43 @@ where
     }
 }
 
-/// Atomic storage for `f32` based on binary representation via `AtomicU32`.
-#[derive(Debug, Default)]
-pub struct AtomicF32(AtomicU32);
-
-impl AtomicF32 {
-    pub const fn new(val: f32) -> Self {
-        Self(AtomicU32::new(val.to_bits()))
-    }
-
-    pub fn load(&self, ordering: Ordering) -> f32 {
-        f32::from_bits(self.0.load(ordering))
-    }
-
-    pub fn store(&self, val: f32, ordering: Ordering) {
-        self.0.store(val.to_bits(), ordering);
-    }
-}
-
-/// Trait for atomic types storing the last successful value for non-blocking
-/// periodic sampling in the render loop.
-pub trait AtomicSampleStorage: Send + Sync {
-    type Value: Copy;
-    fn load_sample(&self) -> Self::Value;
-    fn store_sample(&self, val: Self::Value);
-}
-
-impl AtomicSampleStorage for AtomicU64 {
-    type Value = u64;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicU32 {
-    type Value = u32;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicUsize {
-    type Value = usize;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicBool {
-    type Value = bool;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicI32 {
-    type Value = i32;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicI64 {
-    type Value = i64;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-impl AtomicSampleStorage for AtomicF32 {
-    type Value = f32;
-    fn load_sample(&self) -> Self::Value {
-        self.load(Ordering::Relaxed)
-    }
-    fn store_sample(&self, val: Self::Value) {
-        self.store(val, Ordering::Relaxed);
-    }
-}
-
-/// Helper for non-blocking periodic sampling in the render loop (90Hz OpenXR)
-/// with fallback to the last successfully sampled value under lock contention.
-///
-/// When the lock is free, evaluates `f(&*guard)`, stores the result in atomic
-/// storage, and returns it. Under contention, immediately returns the last
-/// cached value without blocking the render loop.
-pub fn try_sample_cached<T, S, F>(lock: &Mutex<T>, cache: &S, f: F) -> S::Value
-where
-    S: AtomicSampleStorage,
-    F: FnOnce(&T) -> S::Value,
-{
-    match lock.try_lock() {
-        Ok(guard) => {
-            let val = f(&*guard);
-            cache.store_sample(val);
-            val
-        }
-        Err(_) => cache.load_sample(),
-    }
-}
-
-/// Non-blocking cached sampler retaining the last successful sample.
-#[derive(Debug, Default)]
-pub struct CachedSampler<S> {
-    cache: S,
-}
-
-impl<S: AtomicSampleStorage> CachedSampler<S> {
-    pub const fn new(cache: S) -> Self {
-        Self { cache }
-    }
-
-    pub fn sample<T, F>(&self, lock: &Mutex<T>, f: F) -> S::Value
-    where
-        F: FnOnce(&T) -> S::Value,
-    {
-        try_sample_cached(lock, &self.cache, f)
-    }
-
-    pub fn load(&self) -> S::Value {
-        self.cache.load_sample()
-    }
-
-    pub fn store(&self, val: S::Value) {
-        self.cache.store_sample(val);
-    }
-}
-
-pub type CachedU64 = CachedSampler<AtomicU64>;
-pub type CachedU32 = CachedSampler<AtomicU32>;
-pub type CachedF32 = CachedSampler<AtomicF32>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn demux_read_result_is_discarded_if_epoch_changes_during_blocked_read() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        let epoch = Arc::new(AtomicU64::new(7));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let read_epoch = epoch.clone();
+        let worker = thread::spawn(move || {
+            read_packet_for_epoch(
+                7,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    "packet observed in old epoch"
+                },
+                || read_epoch.load(Ordering::SeqCst),
+            )
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        epoch.store(8, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), None);
+
+        // An unchanged epoch preserves the exact result for normal dispatch.
+        assert_eq!(read_packet_for_epoch(8, || 42, || 8), Some(42));
+    }
 
     #[test]
     fn new_generations_do_not_share_flags() {
@@ -376,6 +179,35 @@ mod tests {
         // exact bug T2.6 fixed (old generations' flags used to be reused).
         assert!(!gen_a.is_playing());
         assert!(gen_b.is_playing());
+    }
+
+    #[test]
+    fn paused_generation_blocks_work_until_explicit_resume() {
+        use std::sync::mpsc;
+        let generation = Generation::with_initial_playing(false);
+        let worker_generation = generation.clone();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let (step_tx, step_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in 0..3 {
+                step_rx.recv().unwrap();
+                observed_tx.send(worker_generation.is_running() && worker_generation.is_playing()).unwrap();
+            }
+        });
+        step_tx.send(()).unwrap();
+        assert!(!observed_rx.recv().unwrap());
+        step_tx.send(()).unwrap();
+        assert!(!observed_rx.recv().unwrap());
+        generation.set_playing(true);
+        step_tx.send(()).unwrap();
+        assert!(observed_rx.recv().unwrap());
+        generation.stop_and_join(vec![worker]);
+    }
+
+    #[test]
+    fn normal_generation_still_starts_playing() {
+        assert!(Generation::new().is_playing());
+        assert!(Generation::with_initial_playing(true).is_playing());
     }
 
     #[test]
@@ -452,63 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_join_triggers_latching_stop_interrupt() {
-        let gen = Generation::new();
-        let interrupt = gen.interrupt_handle();
-        assert!(!gen.is_interrupted());
-        assert!(!interrupt.is_interrupted());
-        assert!(!interrupt.is_stopped());
-
-        let handle = thread::spawn(|| {});
-        gen.clone().stop_and_join(vec![handle]);
-
-        assert!(gen.is_interrupted());
-        assert!(interrupt.is_interrupted());
-        assert!(interrupt.is_stopped());
-    }
-
-    #[test]
-    fn interrupt_handle_stop_is_latching_and_not_cleared_by_seek() {
-        let handle = InterruptHandle::new();
-        assert!(!handle.is_interrupted());
-        assert!(!handle.is_stopped());
-        assert!(!handle.is_seek_interrupted());
-
-        handle.trigger_seek();
-        assert!(handle.is_interrupted());
-        assert!(handle.is_seek_interrupted());
-        assert!(!handle.is_stopped());
-
-        handle.trigger_stop();
-        assert!(handle.is_interrupted());
-        assert!(handle.is_stopped());
-
-        handle.clear_seek();
-        // Crucial invariant: clearing seek must NOT erase a concurrent stop signal (#173).
-        assert!(handle.is_interrupted());
-        assert!(handle.is_stopped());
-        assert!(!handle.is_seek_interrupted());
-    }
-
-    #[test]
-    fn cancel_action_decision_matrix() {
-        // Normal playback running without stop: continue loop to process seek/commands
-        assert_eq!(resolve_cancel_action(false, true), CancelAction::Continue);
-
-        // Session was stopped while running flag is still true (e.g. stop_and_join triggered)
-        assert_eq!(resolve_cancel_action(true, true), CancelAction::ExitThread);
-
-        // Session was marked not running
-        assert_eq!(
-            resolve_cancel_action(false, false),
-            CancelAction::ExitThread
-        );
-
-        // Both stopped and not running
-        assert_eq!(resolve_cancel_action(true, false), CancelAction::ExitThread);
-    }
-
-    #[test]
     fn try_sample_or_returns_value_when_uncontended() {
         let lock = Mutex::new(42);
         let val = try_sample_or(&lock, 0, |v| *v * 2);
@@ -548,148 +323,5 @@ mod tests {
             elapsed < Duration::from_millis(10),
             "try_sample_or demorou demais ({elapsed:?}), bloqueou a thread!"
         );
-    }
-
-    #[test]
-    fn try_sample_cached_returns_last_successful_value_during_contention_and_new_value_when_free() {
-        let lock = Arc::new(Mutex::new(10u64));
-        let cache = AtomicU64::new(0);
-
-        // Initial sample when uncontended: reads current value 10 and stores it in cache
-        let val1 = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(val1, 10);
-        assert_eq!(cache.load(Ordering::Relaxed), 10);
-
-        // Spawn background thread to simulate load/seek holding lock
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let lock_clone = lock.clone();
-        let background_thread = thread::spawn(move || {
-            let mut guard = lock_clone.lock().unwrap();
-            *guard = 42; // value updated while lock is held
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-
-        started_rx.recv().unwrap();
-
-        // While contended, try_sample_cached MUST return the last known value (10), NOT 0
-        let contended_val = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(
-            contended_val, 10,
-            "must return last successful value during lock contention"
-        );
-
-        // Release lock
-        release_tx.send(()).unwrap();
-        background_thread.join().unwrap();
-
-        // Once free, try_sample_cached returns the new value (42) and updates the cache
-        let new_val = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(new_val, 42);
-        assert_eq!(cache.load(Ordering::Relaxed), 42);
-    }
-
-    #[test]
-    fn try_sample_cached_f32_works_with_atomic_f32() {
-        let lock = Arc::new(Mutex::new(12.5f32));
-        let cache = AtomicF32::new(0.0);
-
-        let val1 = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(val1, 12.5);
-
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let lock_clone = lock.clone();
-        let background_thread = thread::spawn(move || {
-            let mut guard = lock_clone.lock().unwrap();
-            *guard = 99.5;
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-
-        started_rx.recv().unwrap();
-
-        // While contended, returns 12.5 instead of 0.0
-        let contended_val = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(contended_val, 12.5);
-
-        release_tx.send(()).unwrap();
-        background_thread.join().unwrap();
-
-        let new_val = try_sample_cached(&lock, &cache, |v| *v);
-        assert_eq!(new_val, 99.5);
-    }
-
-    #[test]
-    fn cached_sampler_struct_helper() {
-        let lock = Arc::new(Mutex::new(5u32));
-        let sampler = CachedU32::new(AtomicU32::new(0));
-
-        assert_eq!(sampler.sample(&lock, |v| *v), 5);
-
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let lock_clone = lock.clone();
-        let background_thread = thread::spawn(move || {
-            let mut guard = lock_clone.lock().unwrap();
-            *guard = 15;
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-
-        started_rx.recv().unwrap();
-
-        assert_eq!(sampler.sample(&lock, |v| *v), 5);
-
-        release_tx.send(()).unwrap();
-        background_thread.join().unwrap();
-
-        assert_eq!(sampler.sample(&lock, |v| *v), 15);
-    }
-
-    #[test]
-    fn try_sample_cached_preserves_hdr_transfer_code_under_lock_contention() {
-        // Simulates HDR transfer code: 0 = SDR, 1 = PQ, 2 = HLG (#254).
-        let controller_lock = Arc::new(Mutex::new(1u32)); // PQ
-        let cache = AtomicU32::new(0);
-
-        // Initial sample populates cache with PQ (1).
-        let val1 = try_sample_cached(&controller_lock, &cache, |v| *v);
-        assert_eq!(val1, 1);
-        assert_eq!(cache.load(Ordering::Relaxed), 1);
-
-        // Simulate lock contention while controller is locked (e.g. during seek or demux).
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        let lock_clone = controller_lock.clone();
-        let background_thread = thread::spawn(move || {
-            let mut guard = lock_clone.lock().unwrap();
-            *guard = 2; // HLG updated during session transition
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-
-        started_rx.recv().unwrap();
-
-        // Under contention, MUST return the last known HDR code (1 / PQ), NOT 0 (SDR fallback).
-        let contended_val = try_sample_cached(&controller_lock, &cache, |v| *v);
-        assert_eq!(
-            contended_val, 1,
-            "must return last successful HDR code during lock contention to prevent 1-frame SDR flash"
-        );
-
-        // Release lock
-        release_tx.send(()).unwrap();
-        background_thread.join().unwrap();
-
-        // Once free, updates to new HDR transfer code (2 / HLG)
-        let new_val = try_sample_cached(&controller_lock, &cache, |v| *v);
-        assert_eq!(new_val, 2);
-        assert_eq!(cache.load(Ordering::Relaxed), 2);
     }
 }

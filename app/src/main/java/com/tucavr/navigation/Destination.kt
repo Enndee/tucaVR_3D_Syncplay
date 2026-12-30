@@ -51,6 +51,15 @@ sealed class Destination {
      */
     object NetworkHome : Destination()
 
+    /** Shared playback server choice & auto-connect screen (default landing point). */
+    object SharedServer : Destination()
+
+    /** Shared server movie browser (unlocked after connecting to a server). */
+    object SharedMovies : Destination()
+
+    /** Dedicated Sound Sync Test screen (right-joystick audio delay calibration, synced across headsets). */
+    object SoundSyncTest : Destination()
+
     /** Listagem de um diretorio dentro de um compartilhamento SMB ja conectado. */
     data class NetworkFiles(val server: SmbServer, val path: String) : Destination()
 

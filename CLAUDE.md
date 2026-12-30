@@ -12,7 +12,7 @@ tucaVR for Meta Quest 3 (Qualcomm XR2 Gen 2): a 2D/3D video player built as a fu
 Kotlin (app/) <-JNI-> C++ (native/) <-C ABI-> Rust (rust/bridge -> core/protocols/audio/media-logic)
 ```
 
-- **Kotlin** (`app/src/main/java/com/tucavr/`): Android app shell, UI (drawn inside `android.app.Presentation`s on `VirtualDisplay`s, projected as textures onto 3D quads by C++: plain Android `View`s for the main panels, Jetpack Compose + Android System WebView for the in-app web browser panel — **not** XML layouts), network credential storage, Room-based playback history, i18n resources.
+- **Kotlin** (`app/src/main/java/com/tucavr/`): Android app shell, UI (drawn inside `android.app.Presentation`s on `VirtualDisplay`s, projected as textures onto 3D quads by C++: plain Android `View`s for the main panels, Jetpack Compose + GeckoView for the in-app web browser panel — **not** XML layouts), network credential storage, Room-based playback history, i18n resources.
 - **C++** (`native/src/`, built via CMake, `native/CMakeLists.txt`): OpenXR session/swapchain/render loop, controller input, zero-copy import of decoded `AHardwareBuffer` frames. Two graphics back-ends, chosen at build time:
   - **Vulkan** (`vr_player_app_vulkan.cpp` + `vr_player_jni_vulkan.cpp`) is what every default build compiles: `app/build.gradle.kts` passes `-DVRPLAYER_GRAPHICS_API=VULKAN` unless `-PvrplayerGraphicsApi=GLES` is given, overriding the `GLES` default in `native/CMakeLists.txt`. Frames are imported via `VkSamplerYcbcrConversion`; this path does not link OVRFW.
   - **GLES** (`vr_player_app.cpp`, Meta's `SampleXrFramework`/OVRFW from `sdk/meta-openxr-sdk/`, frames via `eglCreateImageKHR` -> `GL_TEXTURE_EXTERNAL_OES`) stays compilable as a fallback until headset validation of the Vulkan cut (`docs/VULKAN-MIGRATION-PLAN.md`, Stage 6), but is frozen: rendering work goes into the Vulkan path only, with no mirroring into GLES.
@@ -32,7 +32,7 @@ Screen/stereo mode encoding (2D/SBS/OU/360/180/Cubemap/EAC/Fisheye variants) is 
 
 ## Build commands
 
-One-time setup after cloning (downloads `ffmpeg-android-maker` and the latest public Meta OpenXR SDK release):
+One-time setup after cloning (checks out the pinned `ffmpeg-android-maker` commit; if the Meta OpenXR SDK is absent, requires an immutable versioned archive URL and its published SHA-256 via `META_OPENXR_SDK_URL` and `META_OPENXR_SDK_SHA256`):
 ```bash
 ./scripts/setup-deps.sh
 ```
@@ -90,11 +90,7 @@ cd rust && cargo test -p media-logic sync::tests::some_test_name
 ./gradlew ktlintCheck
 ./gradlew :app:lintDebug
 
-# Brand asset tests (system splash, intro Lottie, launcher icon); the first run builds
-# build/brand-venv from design/logo/requirements.txt, so it needs network access once
-./scripts/test-brand-transition.sh --skip-gradle
-
-# Run all host unit tests at once (Rust + C++ host + Kotlin JVM + brand assets; no lint)
+# Run all host unit tests at once (Rust + C++ host + Kotlin JVM; no lint)
 make test
 ```
 
@@ -119,15 +115,14 @@ Android Lint's `HardcodedText` only checks XML, so `UiSourceGuardsTest` (in `tes
 
 ## CI (`.github/workflows/main.yml`)
 
-The CI workflow (`tucaVR CI`) runs these parallel jobs. On pull requests a `changes` job path-filters them (Rust, C++, Android, APK, docs, brand); pushes and manual runs run everything:
+The CI workflow (`tucaVR CI`) runs these parallel jobs. On pull requests a `changes` job path-filters them (Rust, C++, Android, APK, docs); pushes and manual runs run everything:
 1. `security-and-workflows`: `actionlint` (workflow lint), `cargo-deny` (`check licenses bans sources`), `gitleaks` (secret scan, non-blocking: `continue-on-error`).
 2. `rust-checks`: `cargo fmt --check`, `cargo clippy -p protocols -p media-logic --all-targets --all-features -- -D warnings`, `cargo test -p protocols -p media-logic`.
 3. `cpp-checks`: `clang-format --dry-run -Werror`, `./scripts/check-shaders.sh`, `ENABLE_ASAN=1 ./scripts/test-native-host.sh`.
 4. `android-checks`: `./gradlew ktlintCheck`, `./gradlew :app:lintDebug`, `./gradlew testDebugUnitTest`.
 5. `markdown-checks`: `markdownlint-cli2` (config in `.markdownlint-cli2.jsonc`).
-6. `brand-checks`: `./scripts/test-brand-transition.sh --skip-gradle` (regenerates the brand assets from `design/logo/` and checks the splash, intro and launcher icon; its Gradle-backed tests are skipped because `android-checks` already covers them).
-7. `ci-gate`: the single check branch protection needs; it fails if any job failed and treats path-filter skips as success.
+6. `ci-gate`: the single check branch protection needs; it fails if any job failed and treats path-filter skips as success.
 
-`build-apk` (runs only on `BGLuis/vr-multmidia` or `BGLuis/tucaVR`, when the APK path filter matches) depends on `changes` and the first four check jobs above not failing, executes the real native/C++ + Rust + Gradle build, and uploads `VR-Player-APK-<ref>-<run_id>` as an artifact. Both native (CMake/NDK) and Rust (`cargo ndk`) compiles are wrapped with `hendrikmuhs/ccache-action` and `mozilla-actions/sccache-action` respectively to avoid full rebuilds from scratch on every run — see the `ccachePath` detection in `app/build.gradle.kts` (only activates when `ccache` is on `PATH`, so local dev builds are unaffected).
+`build-apk` (runs only on `BGLuis/vr-multmidia` or `BGLuis/tucaVR`, when the APK path filter matches) depends on `changes` and the four check jobs above not failing, executes the real native/C++ + Rust + Gradle build, and uploads `VR-Player-APK-<ref>-<run_id>` as an artifact. Both native (CMake/NDK) and Rust (`cargo ndk`) compiles are wrapped with `hendrikmuhs/ccache-action` and `mozilla-actions/sccache-action` respectively to avoid full rebuilds from scratch on every run — see the `ccachePath` detection in `app/build.gradle.kts` (only activates when `ccache` is on `PATH`, so local dev builds are unaffected).
 
 `.github/workflows/release.yml` reuses the CI build instead of compiling the APK itself: it triggers via `workflow_run` after `tucaVR CI` succeeds, looks up that CI run's `VR-Player-APK-*` artifact for the exact commit (`locate-artifact` job, via `gh api .../actions/runs?head_sha=...`) and publishes that. If no matching CI run is found (e.g. releasing an old tag whose artifact expired), it transparently falls back to the full build steps — same job, steps gated by `steps.reuse.outcome != 'success'`.
