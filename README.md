@@ -17,7 +17,7 @@
 ## Key Features
 
 - **Multi-Headset Synchronized Playback** — Automatically detects 1, 2, or more connected headsets. Play, pause, seek, stop, and switch audio tracks from any headset and every connected headset follows in sync.
-- **Streaming Mode (default) & Preload Mode** — Streams huge 4K 3D files (tested on 35–98 GB `Avatar`, `Aquaman`, `Pacific Rim Uprising`, `Warcraft`, and `Dune`) directly over HTTP range requests with post-seek timeline alignment and fast catch-up; Preload mode remains available as an option.
+- **Streaming Mode (default) & Preload Mode** — Streams huge 4K 3D files (tested on 35–98 GB video files) directly over HTTP range requests with post-seek timeline alignment and fast catch-up; Preload mode remains available as an option.
 - **5.1 Surround Output on Windows** — Automatically detects your Windows default 6-channel WASAPI output device (e.g., Denon AVR over HDMI) and keeps it aligned with playback position, pauses, seeks, and calibrated delay.
 - **Automatic Acoustic Delay Calibration** — One-button **Auto Calibrate** plays orthogonal 1→6 kHz / 6→1 kHz chirps sequentially per headset, temporarily boosts headset volume to 70%, measures the speaker-to-headset offset with the Quest microphone, **auto-saves** each headset's delay independently, restores volume, and returns to the movie in its previous playback mode.
 - **Live Sync Tuning** — Compact `−10 ms` / `Audio Delay` / `+10 ms` bar during movie playback plus full-screen **Sound Sync Test** with right-joystick adjustment.
