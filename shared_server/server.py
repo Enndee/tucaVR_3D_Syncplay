@@ -2846,7 +2846,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = handle_request
 
 
-def create_server(host, port, roots, key, enable_audio=False, factory=audio_factory, calibration_file=None, allow_no_code=False, preload_participants=2, audio_owner=None, *, quest_audio_silent=False, quest_audio_observer_token=None, quest_audio_live=None, _test_live_route=None, _ticketed_live_pipeline=None, _quest_audio_route_epoch_range=None, calibration_store_path=None, dynamic_roster=False, streaming_audio=None):
+def create_server(host, port, roots, key, enable_audio=False, factory=audio_factory, calibration_file=None, allow_no_code=False, preload_participants=2, audio_owner=None, *, quest_audio_silent=False, quest_audio_observer_token=None, quest_audio_live=None, _test_live_route=None, _ticketed_live_pipeline=None, _quest_audio_route_epoch_range=None, calibration_store_path=None, dynamic_roster=False, streaming_audio=None, preload_required=False):
     if type(enable_audio) is not bool or type(allow_no_code) is not bool:
         raise ValueError('invalid server boolean option')
     if type(preload_participants) is not int or preload_participants not in (1, 2):
@@ -2933,7 +2933,7 @@ def create_server(host, port, roots, key, enable_audio=False, factory=audio_fact
         server.state = State(roots, key, enable_audio, factory, calibration_file, allow_no_code, preload_participants, audio_owner,
                              test_audio_route=route, test_only_audio_route=bool(route),
                              clock_domain_id=server.clock_domain_id,
-                             preload_required=_ticketed_live_pipeline is not None,
+                             preload_required=preload_required,
                              calibration_store_path=calibration_store_path,
                              dynamic_roster=dynamic_roster,
                              streaming_audio=streaming_audio)

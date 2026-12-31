@@ -182,6 +182,15 @@ def create_configured_server(profile, *, confirm_audible=False,
                          if profile["quest_silent"] or profile["quest_live"] else None)
 
     calibration_store_path = Path(CONFIG).with_name("tucaVR-shared-server-calibration.json")
+    streaming_audio = None
+    if profile["quest_live"]:
+        try:
+            from .streaming_avr_audio import StreamingAvrAudioPlayer
+        except ImportError:
+            from streaming_avr_audio import StreamingAvrAudioPlayer
+        streaming_audio = StreamingAvrAudioPlayer(
+            saved_endpoint_id=profile["quest_endpoint"].strip()
+        )
     server = create_server(
         host, profile["port"], profile["roots"], profile["key"],
         enable_audio=profile["pc_audio"],
@@ -196,6 +205,7 @@ def create_configured_server(profile, *, confirm_audible=False,
         _quest_audio_route_epoch_range=route_epoch_range,
         calibration_store_path=calibration_store_path,
         dynamic_roster=True,
+        streaming_audio=streaming_audio,
     )
     if runtime_receipt is not None:
         server.runtime_receipt = runtime_receipt

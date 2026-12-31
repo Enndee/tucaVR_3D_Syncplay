@@ -1626,8 +1626,8 @@ class ConfigurationTests(unittest.TestCase):
                     endpoint='explicit', device_index=4, confirm_audible=True),
                 _ticketed_live_pipeline=pipeline)
             try:
-                self.assertTrue(server.state.preload_required)
-                self.assertTrue(server.state.snapshot()['preload_required'])
+                self.assertFalse(server.state.preload_required)
+                self.assertFalse(server.state.snapshot()['preload_required'])
                 self.assertEqual(server.state.preload_participants, 2)
             finally:
                 server.server_close()
