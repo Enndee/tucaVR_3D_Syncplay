@@ -95,11 +95,25 @@ class TicketedMediaTimelineTests(unittest.TestCase):
             presentation_lead_ns=1_000_000_000,
         ), 0)
 
-    def test_late_first_packet_at_nonzero_position_fails_closed(self):
+    def test_small_container_or_frame_quantization_offset_maps_to_zero(self):
+        # e.g. Avengers.Endgame.mkv AC-3 starts at +13 ms (624 samples) after 0.0 s,
+        # and post-seek AC-3 frames can land up to 32 ms after target_seconds.
+        self.assertEqual(self.sample_offset(
+            position=0.0,
+            origin_pts=624,
+            presentation_lead_ns=1_000_000_000,
+        ), 0)
+        self.assertEqual(self.sample_offset(
+            position=12.5,
+            origin_pts=12 * 48_000 + 24_001,
+            presentation_lead_ns=1_000_000_000,
+        ), 0)
+
+    def test_late_first_packet_beyond_jitter_window_fails_closed(self):
         with self.assertRaisesRegex(ValueError, 'source PTS begins after'):
             self.sample_offset(
                 position=12.5,
-                origin_pts=12 * 48_000 + 24_001,
+                origin_pts=12 * 48_000 + 24_000 + 4_801,
                 presentation_lead_ns=1_000_000_000,
             )
 

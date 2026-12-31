@@ -19,6 +19,11 @@ from timestamped_decode_session import DecoderGeneration
 SAMPLE_RATE = 48_000
 MAX_I64 = (1 << 63) - 1
 MAX_TIME_BASE_COMPONENT = 1_000_000_000
+# Real containers and post-seek AC-3 frame boundaries commonly start 1–32 ms
+# (or a few frames) after the paused target timestamp. Tolerate small startup
+# jitter by playing from the first received frame (offset 0), while still
+# failing closed on genuinely late streams (>100 ms).
+MAX_LATE_ORIGIN_SAMPLES = SAMPLE_RATE // 10
 
 
 def _round_nonnegative_fraction(value):
@@ -98,6 +103,8 @@ def make_live_start_sample_offset_provider(presentation_lead_ns):
         origin_seconds = Fraction(origin_pts * time_base_num, time_base_den)
         relative_sample = (target_seconds - origin_seconds) * SAMPLE_RATE
         if relative_sample < 0:
+            if -relative_sample <= MAX_LATE_ORIGIN_SAMPLES:
+                return 0
             raise ValueError('source PTS begins after the scheduled sample origin')
         sample_offset = _round_nonnegative_fraction(relative_sample)
         if sample_offset > MAX_I64:
